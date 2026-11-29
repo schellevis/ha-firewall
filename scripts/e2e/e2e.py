@@ -1,0 +1,243 @@
+"""End-to-end check of ha_firewall in a real Home Assistant 2026.10.4 container.
+
+See docs/TESTING.md. Run from the repository root with the dev venv:
+    .venv/bin/python scripts/e2e/e2e.py [--keep]
+Requires the docker CLI with access to a daemon, and network access (HA image,
+python:3.14-slim image, DB-IP download from inside the HA container).
+"""
+import json, os, secrets, shutil, subprocess, sys, time, urllib.request, urllib.error, urllib.parse
+import pyotp, maxminddb
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(os.path.dirname(HERE))
+BASE = os.environ.get("HAFW_E2E_DIR", "/tmp/hafw-e2e")
+CFG = f"{BASE}/config"
+NET, SUBNET = "hafw-e2e", "10.231.77.0/24"
+HA_IP, CL_IP = "10.231.77.10", "10.231.77.20"
+IMAGE = "ghcr.io/home-assistant/home-assistant:2026.10.4"
+INNER = f"http://{HA_IP}:8123"
+CLIENT_ID = "http://127.0.0.1:18123/"
+REDIRECT = "http://127.0.0.1:18123/?auth_callback=1"
+LOG = []
+RESULTS = []
+SECRETS = set()
+
+
+def red(s: str) -> str:
+    for x in SECRETS:
+        if x:
+            s = s.replace(x, "<redacted>")
+    return s
+
+
+def sh(*args, check=True):
+    r = subprocess.run(args, capture_output=True, text=True)
+    if check and r.returncode:
+        raise RuntimeError(f"{args}: {r.stderr}")
+    return r.stdout
+
+
+def host(method, path, kind="", body="", bearer=""):
+    # "local" requests: from the client container WITHOUT X-Forwarded-For (peer 10.231.77.20 is private => local)
+    if kind == "json":
+        b = json.dumps(body)
+    elif kind == "form":
+        b = urllib.parse.urlencode(body)
+    else:
+        b = ""
+    out = sh("docker", "exec", "hafw-e2e-client", "python", "/e2e/client_req.py", method, INNER + path, kind, b, "", bearer)
+    res = json.loads(out)
+    LOG.append(red(f"local(10.231.77.20, no XFF) {method} {path} -> {res['status']}"))
+    return res
+
+
+def client(method, path, kind="", body="", xff="", bearer=""):
+    if kind == "json":
+        body = json.dumps(body)
+    elif kind == "form":
+        body = urllib.parse.urlencode(body)
+    out = sh("docker", "exec", "hafw-e2e-client", "python", "/e2e/client_req.py", method, INNER + path, kind, body, xff, bearer)
+    res = json.loads(out)
+    LOG.append(red(f"client({CL_IP}, XFF={xff or '-'}) {method} {path} -> {res['status']}"))
+    return res
+
+
+def expect(name, cond, detail=""):
+    RESULTS.append((name, bool(cond), red(str(detail))[:300]))
+    print(("PASS " if cond else "FAIL ") + name + ("" if cond else f"  :: {red(str(detail))[:300]}"), flush=True)
+
+
+def wait_for(fn, timeout=300, step=3):
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            if fn():
+                return True
+        except Exception:
+            pass
+        time.sleep(step)
+    return False
+
+
+def cleanup():
+    sh("docker", "rm", "-f", "hafw-e2e-ha", "hafw-e2e-client", check=False)
+    sh("docker", "network", "rm", NET, check=False)
+
+
+def main():
+    cleanup()
+    if os.path.exists(CFG):
+        shutil.rmtree(CFG)
+    os.makedirs(CFG + "/custom_components")
+    shutil.copytree(f"{REPO}/custom_components/ha_firewall", f"{CFG}/custom_components/ha_firewall",
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    with open(CFG + "/configuration.yaml", "w") as f:
+        f.write("default_config:\n\nhttp:\n  use_x_forwarded_for: true\n  trusted_proxies:\n    - 10.231.77.20\n"
+                "  ip_ban_enabled: true\n  login_attempts_threshold: 5\n\nlogger:\n  default: warning\n")
+    sh("docker", "network", "create", "--subnet", SUBNET, NET)
+    sh("docker", "create", "--name", "hafw-e2e-ha", "--network", NET, "--ip", HA_IP,
+       "-e", "TZ=Europe/Amsterdam", IMAGE)
+    sh("docker", "cp", CFG + "/.", "hafw-e2e-ha:/config/")
+    sh("docker", "start", "hafw-e2e-ha")
+    sh("docker", "run", "-d", "--name", "hafw-e2e-client", "--network", NET, "--ip", CL_IP,
+       "python:3.14-slim", "sleep", "infinity")
+    sh("docker", "exec", "hafw-e2e-client", "mkdir", "-p", "/e2e")
+    sh("docker", "cp", os.path.join(HERE, "client_req.py"), "hafw-e2e-client:/e2e/client_req.py")
+    ok = wait_for(lambda: host("GET", "/api/onboarding")["status"] == 200, timeout=420)
+    expect("HA started and onboarding endpoint reachable", ok)
+
+    # --- onboarding from host (local, peer = docker gateway) ---
+    pw = secrets.token_urlsafe(16); SECRETS.add(pw)
+    r = host("POST", "/api/onboarding/users", "json",
+             {"client_id": CLIENT_ID, "name": "E2E", "username": "e2e", "password": pw, "language": "en"})
+    expect("onboarding user created", r["status"] == 200, r)
+    code = json.loads(r["body"])["auth_code"]; SECRETS.add(code)
+    r = host("POST", "/auth/token", "form", {"grant_type": "authorization_code", "code": code, "client_id": CLIENT_ID})
+    expect("authorization_code grant (local)", r["status"] == 200, r)
+    tok = json.loads(r["body"]); access, refresh = tok["access_token"], tok["refresh_token"]
+    SECRETS.update({access, refresh})
+    for step, body in (("core_config", {}), ("analytics", {}), ("integration", {"client_id": CLIENT_ID, "redirect_uri": REDIRECT})):
+        r = host("POST", f"/api/onboarding/{step}", "json", body, bearer=access)
+        expect(f"onboarding step {step}", r["status"] == 200, r)
+
+    # --- add integration via config flow ---
+    r = host("POST", "/api/config/config_entries/flow", "json", {"handler": "ha_firewall"}, bearer=access)
+    expect("config flow started (user step)", r["status"] == 200 and json.loads(r["body"]).get("step_id") == "user", r)
+    flow_id = json.loads(r["body"])["flow_id"]
+    r = host("POST", f"/api/config/config_entries/flow/{flow_id}", "json",
+             {"allowed_countries": ["NL"], "trusted_networks": [], "unlock_minutes": 60}, bearer=access)
+    j = json.loads(r["body"])
+    expect("totp step shown with placeholders", j.get("step_id") == "totp" and "secret" in j.get("description_placeholders", {}), j.get("step_id"))
+    ph = j["description_placeholders"]; secret = ph["secret"]; unlock_path = ph["unlock_path"]
+    SECRETS.update({secret, unlock_path.rsplit("/", 1)[-1]})
+    expect("qr code rendered as svg", "<svg" in ph.get("qr_code", ""), "")
+    totp = pyotp.TOTP(secret)
+    r = host("POST", f"/api/config/config_entries/flow/{flow_id}", "json", {"code": "000000" if totp.now() != "000000" else "111111"}, bearer=access)
+    expect("wrong enrollment code rejected", json.loads(r["body"]).get("errors", {}).get("base") == "invalid_code" or "invalid_code" in r["body"], r["body"][:200])
+    enroll_step = int(time.time() // 30)
+    r = host("POST", f"/api/config/config_entries/flow/{flow_id}", "json", {"code": totp.now()}, bearer=access)
+    expect("config entry created", json.loads(r["body"]).get("type") == "create_entry", r["body"][:300])
+
+    def fetch_db():
+        r = subprocess.run(["docker", "exec", "hafw-e2e-ha", "cat", "/config/ha_firewall/meta.json"], capture_output=True, text=True)
+        if r.returncode:
+            return False
+        os.makedirs(f"{CFG}/ha_firewall", exist_ok=True)
+        open(f"{CFG}/ha_firewall/meta.json", "w").write(r.stdout)
+        sh("docker", "cp", "hafw-e2e-ha:/config/ha_firewall/dbip-country-lite.mmdb", f"{CFG}/ha_firewall/dbip-country-lite.mmdb")
+        return True
+    ok = wait_for(fetch_db, timeout=300)
+    expect("GeoIP DB downloaded from DB-IP (meta.json present)", ok)
+    meta = json.load(open(f"{CFG}/ha_firewall/meta.json")) if ok else {}
+    size = os.path.getsize(f"{CFG}/ha_firewall/dbip-country-lite.mmdb") if ok else 0
+    LOG.append(f"geoip meta={meta} size={size}")
+    rdr = maxminddb.open_database(f"{CFG}/ha_firewall/dbip-country-lite.mmdb")
+    def cc(ip):
+        rec = rdr.get(ip); return (rec or {}).get("country", {}).get("iso_code")
+    nl_ip = next(ip for ip in ("145.97.0.1", "145.100.0.1", "94.198.159.1", "185.15.58.1", "82.94.0.1") if cc(ip) == "NL")
+    us_ip, us_ip2, us_ip3 = "8.8.8.8", "8.8.4.4", "4.2.2.2"
+    LOG.append(f"nl_ip={nl_ip} ({cc(nl_ip)}), us_ip={us_ip} ({cc(us_ip)}), us_ip2={us_ip2} ({cc(us_ip2)}), us_ip3={us_ip3} ({cc(us_ip3)})")
+    ok = wait_for(lambda: host("GET", "/api/states/sensor.ha_firewall_blocked_today", bearer=access)["status"] == 200, timeout=60)
+    expect("blocked_today sensor exists", ok)
+
+    LOGIN_FLOW = {"client_id": CLIENT_ID, "handler": ["homeassistant", None], "redirect_uri": REDIRECT}
+
+    # --- NL foreign (allowed country, not local) ---
+    r = client("POST", "/auth/token", "form", {"grant_type": "refresh_token", "refresh_token": refresh, "client_id": CLIENT_ID}, xff=nl_ip)
+    expect("NL: refresh_token grant succeeds (Companion keeps working)", r["status"] == 200 and "access_token" in r["body"], r)
+    nl_access = json.loads(r["body"]).get("access_token", ""); SECRETS.add(nl_access)
+    r = client("GET", "/api/", xff=nl_ip, bearer=nl_access)
+    expect("NL: authenticated API call works", r["status"] == 200 and "API running" in r["body"], r)
+    r = client("POST", "/auth/login_flow", "json", LOGIN_FLOW, xff=nl_ip)
+    expect("NL: login flow blocked (403 JSON)", r["status"] == 403 and "home network" in r["body"] and "json" in (r["ctype"] or ""), r)
+    r = client("GET", "/auth/authorize", xff=nl_ip)
+    expect("NL: /auth/authorize blocked (403 HTML)", r["status"] == 403 and "Access denied" in r["body"] and "html" in (r["ctype"] or ""), r)
+    expect("block body does not contain the IP", nl_ip not in r["body"], "")
+
+    # --- US foreign ---
+    r = client("GET", "/api/", xff=us_ip, bearer=access)
+    expect("US: API blocked by country filter (403)", r["status"] == 403 and "location" in r["body"], r)
+    r = client("GET", "/", xff=us_ip)
+    expect("US: frontend blocked (403 HTML)", r["status"] == 403 and "html" in (r["ctype"] or ""), r)
+
+    # --- local client (no XFF; peer 10.231.77.20 private) ---
+    r = client("POST", "/auth/login_flow", "json", LOGIN_FLOW)
+    expect("local: login flow allowed (form)", r["status"] == 200 and '"form"' in r["body"], r)
+
+    time.sleep(12)
+    r = host("GET", "/api/states/sensor.ha_firewall_blocked_today", bearer=access)
+    st = json.loads(r["body"]) if r["status"] == 200 else {}
+    expect("blocked_today counts blocks", r["status"] == 200 and int(float(st.get("state", 0))) >= 3, st.get("state"))
+
+    # --- unlock ---
+    wait_for(lambda: int(time.time() // 30) > enroll_step, timeout=40, step=1)
+    r = client("GET", unlock_path, xff=us_ip)
+    expect("unlock form served to US IP", r["status"] == 200 and "<form" in r["body"], r["status"])
+    c = totp.now()
+    r = client("POST", unlock_path, "form", {"code": c}, xff=us_ip)
+    expect("valid TOTP unlocks US IP", r["status"] == 200 and "Unlocked until" in r["body"], r)
+    r = client("GET", "/api/", xff=us_ip, bearer=access)
+    expect("US (unlocked): API allowed", r["status"] == 200, r)
+    r = client("POST", "/auth/login_flow", "json", LOGIN_FLOW, xff=us_ip)
+    expect("US (unlocked): login flow allowed (form)", r["status"] == 200 and '"form"' in r["body"], r)
+    r = client("POST", unlock_path, "form", {"code": c}, xff=us_ip)
+    expect("replayed TOTP code rejected (403)", r["status"] == 403, r)
+    r = client("GET", "/api/ha_firewall/unlock/wrongid", xff=us_ip3)
+    expect("wrong unlock id -> 404", r["status"] == 404, r)
+
+    # --- switch ---
+    r = host("POST", "/api/services/switch/turn_off", "json", {"entity_id": "switch.ha_firewall_country_filter"}, bearer=access)
+    expect("country filter switched off", r["status"] == 200, r)
+    r = client("GET", "/api/", xff=us_ip2, bearer=access)
+    expect("US2 with country filter off: allowed", r["status"] == 200, r)
+    r = client("POST", "/auth/login_flow", "json", LOGIN_FLOW, xff=us_ip2)
+    expect("US2 with country filter off: login lock still blocks", r["status"] == 403, r)
+    host("POST", "/api/services/switch/turn_on", "json", {"entity_id": "switch.ha_firewall_country_filter"}, bearer=access)
+    r = client("GET", "/api/", xff=us_ip2, bearer=access)
+    expect("US2 with country filter on again: blocked", r["status"] == 403, r)
+
+    # --- log hygiene ---
+    logtxt = subprocess.run(["docker", "logs", "hafw-e2e-ha"], capture_output=True, text=True)
+    full = logtxt.stdout + logtxt.stderr
+    uid = unlock_path.rsplit("/", 1)[-1]
+    expect("HA log contains no unlock id / TOTP secret", uid not in full and secret not in full, "")
+    expect("HA log has no tracebacks from ha_firewall", "Traceback" not in full or "ha_firewall" not in full.split("Traceback", 1)[1][:3000], "")
+    errs = [l for l in full.splitlines() if "ha_firewall" in l and ("ERROR" in l or "WARNING" in l)]
+    LOG.append("ha_firewall log lines (redacted):\n" + red("\n".join(errs[:40])))
+
+    print("\n==== REQUEST LOG (redacted) ====")
+    print("\n".join(LOG))
+    failed = [n for n, ok, _ in RESULTS if not ok]
+    print(f"\n==== SUMMARY: {len(RESULTS) - len(failed)}/{len(RESULTS)} passed ====")
+    for n in failed:
+        print("FAILED:", n)
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    try:
+        rc = main()
+    finally:
+        if "--keep" not in sys.argv:
+            cleanup()
+    sys.exit(rc)

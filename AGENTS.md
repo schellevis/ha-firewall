@@ -13,7 +13,7 @@ TOTP unlock via a secret URL, two switches and a blocked-requests sensor. See
 ## Repository layout
 
 - `custom_components/ha_firewall/` — the integration.
-  - `const.py` — all constants (domain, config keys, defaults, path/limit/GeoIP constants). Keep new constants here, not inline.
+  - `const.py` — shared constants (domain, config keys, defaults, login/unlock paths, limits, GeoIP URL/paths, event and issue ids). Module-private tuning constants live in their module (e.g. `geoip.py` size limits and sentinels, `unlock.py` TOTP step and tracking caps).
   - `rules.py` — pure, I/O-free decision logic (`decide`, `parse_ip`, `parse_networks`, `is_login_path`, `is_unlock_path`). Its only Home Assistant import is `homeassistant.util.network.is_local`.
   - `runtime.py` — shared mutable runtime state (`FirewallRuntime`, immutable `FirewallSettings`, `BlockStats`).
   - `hook.py` — the aiohttp request middleware and its install (`install_hook`); the middleware does no per-request I/O and no executor jobs.
@@ -25,6 +25,9 @@ TOTP unlock via a secret URL, two switches and a blocked-requests sensor. See
   - `strings.json`, `translations/en.json`, `translations/nl.json` — UI strings.
   - `manifest.json` — integration manifest (`single_config_entry: true`, `config_flow: true`).
 - `hacs.json` — HACS metadata (min Home Assistant `2026.10.0`).
+- `docs/DESIGN.md` — design decisions, verified upstream facts and pitfalls. **Read it before changing `hook.py` or `unlock.py`.**
+- `docs/TESTING.md` — test overview, test-harness pitfalls, end-to-end test.
+- `scripts/e2e/` — end-to-end test against a real Home Assistant 2026.10.4 container (needs Docker).
 - `tests/` — pytest suite (pytest-homeassistant-custom-component).
 - `pyproject.toml` — pytest config (`asyncio_mode = "auto"`, `testpaths = ["tests"]`).
 - `requirements_test.txt` — pinned test/dev dependencies.
@@ -78,4 +81,5 @@ Do not add network access to tests: the GeoIP download is exercised via the
   keys and the same `{placeholder}` tokens.
 - Entity naming uses `_attr_has_entity_name = True` plus
   `_attr_translation_key`; unique ids are `<entry_id>_<key>`.
-- Workers never commit, push, reset or revert. Git state is left to the user.
+- Verify Home Assistant APIs against the pinned release (2026.10.4 in `.venv`), not the HA `dev` branch — they differ (see `docs/DESIGN.md` "Version pitfalls").
+- After upgrading Home Assistant or aiohttp, run the full suite: the request hook depends on private aiohttp internals and `tests/test_hook.py` guards them.

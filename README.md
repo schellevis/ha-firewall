@@ -64,13 +64,15 @@ Options can be changed at any time and take effect with the next request; existi
    `/api/ha_firewall/unlock/<secret-id>`
 3. Enter the 6-digit code from your authenticator app. Your IP is allowlisted for the configured duration; a persistent notification shows the IP, country and expiry.
 
-Protections on the unlock URL: a 256-bit random path, TOTP with replay protection (each code works at most once), a per-IP limiter (5 wrong attempts/hour) and a global wrong-code limiter (20/hour). Banned IPs are rejected by Home Assistant before reaching it. If you lose the URL or secret, use **Reset emergency unlock** in the integration options (requires the current code); this generates a new URL/secret and revokes all current unlocks.
+Protections on the unlock URL: a 256-bit random path, TOTP with replay protection (each code works at most once), a per-IP limiter (5 wrong attempts/hour) and a global wrong-code limiter (20/hour). Banned IPs are rejected by Home Assistant before reaching it. If you lose the URL or secret, or suspect it leaked, use **Reset emergency unlock** in the integration options (you must be logged in to Home Assistant; it shows a new URL, secret and QR code and asks for a code from the *new* secret). This revokes all current unlocks and invalidates the old URL.
 
 ## Companion app
 
 - **Log in at home first**, using the internal URL, so the app stores its tokens before the rules are active.
 - The app needs **location permission "Always"** (and Wi-Fi SSID/bSSID access) so it can detect the home network and switch to the internal URL automatically; otherwise it may route home traffic through the external/Remote UI path and get blocked or prompt for login it cannot complete (the login flow is blocked for foreign IPs — unlock with your emergency URL if needed).
 - **Token refresh is not blocked**: `/auth/token` is not part of the login flow, so the app keeps refreshing tokens from allowed countries/networks.
+- You only need to log in again after the refresh token expires (**90 days without any use** — every use extends it), after revoking it, or after reinstalling the app. Do that at home, or unlock first with the emergency URL.
+- Abroad, the country filter blocks the app too. Before travelling, turn the **Country filter** switch off (the login lock can stay on), or use the emergency unlock URL while away.
 
 ## Limitations
 
@@ -88,6 +90,11 @@ Protections on the unlock URL: a 256-bit random path, TOTP with replay protectio
 ## Attribution
 
 This product uses IP geolocation data from DB-IP: [IP Geolocation by DB-IP](https://db-ip.com), licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+
+## Documentation
+
+- [`docs/DESIGN.md`](docs/DESIGN.md) — design decisions, verified Home Assistant/aiohttp/Nabu Casa facts, the request-hook technique, known limitations.
+- [`docs/TESTING.md`](docs/TESTING.md) — test suite, test-harness pitfalls, and the end-to-end test against a real Home Assistant container (`scripts/e2e/`).
 
 ## Development
 

@@ -1,0 +1,80 @@
+# Testing HA Firewall
+
+## Unit and integration tests
+
+```bash
+uv venv --python 3.14 .venv
+uv pip install --python .venv/bin/python -r requirements_test.txt
+PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest -p no:cacheprovider -q
+```
+
+150 tests (pytest-homeassistant-custom-component 0.13.375 → Home Assistant
+2026.10.4, aiohttp 3.14.5). Tests never touch the network.
+
+| File | Covers |
+|---|---|
+| `tests/test_rules.py` | decision order, IP parsing, login/unlock path classification |
+| `tests/test_hook.py` | middleware install (both timings), effective order vs. HA's forwarded/ban middleware, cache-clear regression on a warmed route, block responses, throttled events |
+| `tests/test_unlock.py` | TOTP verification and replay, limiters, view responses/headers, confirmed write and failure paths, native ban accounting (incl. Supervisor IP, IPv4-mapped IPv6), log hygiene, cancellation, retirement |
+| `tests/test_geoip.py` | load/download/fallback month, rejection cases (corrupt, wrong type, missing sentinel, size limits, truncated gzip), cache swap, meta retry |
+| `tests/test_config_flow.py` | user/TOTP flow, options (in place), reset of the unlock secret |
+| `tests/test_init.py` | setup/unload/reload/disable/remove lifecycle, switches, sensor restore/flush, Repairs issues, end-to-end inside the HA test harness |
+
+### Test-harness pitfalls (learned while building)
+
+- `tests/conftest.py` overrides `hass_config_dir` with `hass_tmp_config_dir`;
+  without it HA writes (`ip_bans.yaml`, `.storage/*`) land in the plugin's
+  `testing_config` inside `.venv` and leak between runs.
+- Simulate foreign clients only through HA's real forwarded handling
+  (`use_x_forwarded_for: true`, `trusted_proxies: [127.0.0.1]`,
+  `X-Forwarded-For`), never by patching `request.remote` — otherwise middleware
+  order is not really tested.
+- `pyotp.TOTP.at(int)` goes through naive local time and can mismatch under the
+  test timezone; use `unlock.verify_totp(...)` / `generate_otp(int(t // 30))`.
+- Under the `freezer` fixture `asyncio.sleep(>0)` hangs, and a large
+  `freezer.tick` can fire HA's http config auto-revert timer — use
+  `freezer.move_to` or patch `dt_util.utcnow`.
+- `hass.async_block_till_done()` waits for the manager-owned unlock task; with a
+  paused write, release it first.
+- MMDB fixtures: `mmdb_writer.MMDBWriter(ip_version=4, database_type=...)` +
+  `insert_network(netaddr.IPSet([cidr]), {"country": {"iso_code": ...}})`.
+
+## End-to-end test in a real Home Assistant container
+
+`scripts/e2e/e2e.py` starts `ghcr.io/home-assistant/home-assistant:2026.10.4` with
+the integration, performs onboarding, adds the integration through the REST config
+flow (including TOTP enrollment), lets it download the real DB-IP database, and
+checks 34 behaviours:
+
+- NL client: `refresh_token` grant → 200 and authenticated `/api/` → 200, but
+  `/auth/login_flow` → 403 JSON and `/auth/authorize` → 403 HTML;
+- US client: `/api/` and `/` → 403;
+- local client (no `X-Forwarded-For`): login flow → 200 form;
+- unlock: form served, valid code unlocks, replay → 403, wrong id → 404, unlocked
+  client can use the API and the login flow;
+- switch: country filter off → US allowed (login lock still blocks), on → blocked;
+- sensor counts blocks; HA log contains no unlock id or TOTP secret.
+
+```bash
+.venv/bin/python scripts/e2e/e2e.py          # cleans up containers afterwards
+.venv/bin/python scripts/e2e/e2e.py --keep   # keep containers for inspection
+```
+
+Requirements and notes:
+
+- `docker` CLI with access to a daemon; network access for the images and for the
+  DB-IP download made by HA inside the container. Working dir: `$HAFW_E2E_DIR`
+  (default `/tmp/hafw-e2e`).
+- It creates network `hafw-e2e` (`10.231.77.0/24`), containers `hafw-e2e-ha`
+  (`10.231.77.10`) and `hafw-e2e-client` (`10.231.77.20`). The subnet must be
+  **private** (the client without `X-Forwarded-For` must count as local) and must
+  not overlap existing Docker networks — change it in the script if needed.
+- All requests are made from the client container and the config is copied with
+  `docker cp`, so it also works when the Docker daemon is remote (e.g. a mounted
+  socket from another host/container, where `127.0.0.1` port publishing and bind
+  mounts would refer to the daemon's host).
+- `trusted_proxies` is the client container's IP; foreign visitors are simulated
+  with `X-Forwarded-For`. Nabu Casa Remote UI and a physical Companion app are not
+  exercised.
+- The test user's password and all tokens/secrets are random per run and redacted
+  from the printed log.
