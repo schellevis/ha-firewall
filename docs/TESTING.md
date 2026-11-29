@@ -8,16 +8,16 @@ uv pip install --python .venv/bin/python -r requirements_test.txt
 PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest -p no:cacheprovider -q
 ```
 
-150 tests (pytest-homeassistant-custom-component 0.13.375 → Home Assistant
+170 tests (pytest-homeassistant-custom-component 0.13.375 → Home Assistant
 2026.10.4, aiohttp 3.14.5). Tests never touch the network.
 
 | File | Covers |
 |---|---|
-| `tests/test_rules.py` | decision order, IP parsing, login/unlock path classification |
+| `tests/test_rules.py` | decision order, IP parsing, login/unlock path classification, dry-run `check` |
 | `tests/test_hook.py` | middleware install (both timings), effective order vs. HA's forwarded/ban middleware, cache-clear regression on a warmed route, block responses, throttled events |
 | `tests/test_unlock.py` | TOTP verification and replay, limiters, view responses/headers, confirmed write and failure paths, native ban accounting (incl. Supervisor IP, IPv4-mapped IPv6), log hygiene, cancellation, retirement |
 | `tests/test_geoip.py` | load/download/fallback month, rejection cases (corrupt, wrong type, missing sentinel, size limits, truncated gzip), cache swap, meta retry |
-| `tests/test_config_flow.py` | user/TOTP flow, options (in place), reset of the unlock secret |
+| `tests/test_config_flow.py` | user/TOTP flow, options (in place), reset of the unlock secret, connection check (incl. over the real REST flow with `X-Forwarded-For`) |
 | `tests/test_init.py` | setup/unload/reload/disable/remove lifecycle, switches, sensor restore/flush, Repairs issues, end-to-end inside the HA test harness |
 
 ### Test-harness pitfalls (learned while building)

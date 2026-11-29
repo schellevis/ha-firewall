@@ -184,7 +184,7 @@ async def test_options_menu(hass: HomeAssistant) -> None:
     entry = await _entry(hass)
     result = await hass.config_entries.options.async_init(entry.entry_id)
     assert result["type"] is FlowResultType.MENU
-    assert result["menu_options"] == ["settings", "reset_unlock"]
+    assert result["menu_options"] == ["settings", "check_connection", "reset_unlock"]
 
 
 async def test_options_settings_in_place(hass: HomeAssistant) -> None:
@@ -276,3 +276,166 @@ async def test_options_reset_unlock(hass: HomeAssistant) -> None:
     assert not old_mgr.is_unlocked(ip_address("203.0.113.5"))
     assert new_mgr.id_matches(entry.data[CONF_UNLOCK_ID])
 
+
+
+# --- options: check connection --------------------------------------------
+
+
+class _FakeGeoIP:
+    loaded = True
+    month = "2026-11"
+
+    def __init__(self, mapping: dict[str, str]) -> None:
+        self.mapping = mapping
+
+    def lookup(self, ip):
+        return self.mapping.get(str(ip))
+
+
+async def _open_check(hass: HomeAssistant, entry: MockConfigEntry):
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    return await hass.config_entries.options.async_configure(
+        result["flow_id"], {"next_step_id": "check_connection"}
+    )
+
+
+async def test_options_menu_has_check(hass: HomeAssistant) -> None:
+    entry = await _entry(hass)
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    assert "check_connection" in result["menu_options"]
+
+
+@pytest.mark.parametrize(
+    ("remote", "expected"),
+    [
+        (
+            "203.0.113.5",
+            {"ip": "203.0.113.5", "country": "US", "local": "❌", "trusted": "❌",
+             "unlocked": "❌", "login_result": "⛔", "access_result": "⛔"},
+        ),
+        (
+            "100.64.1.2",
+            {"ip": "100.64.1.2", "country": "—", "login_result": "⛔",
+             "access_result": "⛔"},
+        ),
+        (
+            "172.17.0.1",
+            {"ip": "172.17.0.1", "local": "✅", "login_result": "✅",
+             "access_result": "✅"},
+        ),
+        (
+            "::ffff:203.0.113.7",
+            {"ip": "203.0.113.7", "country": "NL", "login_result": "⛔",
+             "access_result": "✅"},
+        ),
+    ],
+)
+async def test_check_connection_verdicts(
+    hass: HomeAssistant, remote: str, expected: dict[str, str]
+) -> None:
+    """The dry run reports the real decision for the requesting client."""
+    from types import SimpleNamespace
+
+    from homeassistant.helpers.http import current_request
+
+    entry = await _entry(hass)
+    hass.data[DOMAIN].geoip = _FakeGeoIP({"203.0.113.5": "US", "203.0.113.7": "NL"})
+    token = current_request.set(SimpleNamespace(remote=remote))
+    try:
+        result = await _open_check(hass, entry)
+    finally:
+        current_request.reset(token)
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "check_connection"
+    ph = result["description_placeholders"]
+    assert ph["geoip"] == "2026-11"
+    assert ph["allowed"] == "NL"
+    assert ph["login_lock"] == "✅" and ph["country_filter"] == "✅"
+    for key, value in expected.items():
+        assert ph[key] == value, key
+
+
+async def test_check_connection_trusted_and_switches(hass: HomeAssistant) -> None:
+    from types import SimpleNamespace
+
+    from homeassistant.helpers.http import current_request
+
+    entry = await _entry(hass)
+    rt = hass.data[DOMAIN]
+    rt.geoip = _FakeGeoIP({})
+    rt.login_lock = False
+    rt.country_filter = False
+    token = current_request.set(SimpleNamespace(remote="100.64.1.2"))
+    try:
+        ph = (await _open_check(hass, entry))["description_placeholders"]
+    finally:
+        current_request.reset(token)
+    assert ph["login_lock"] == "❌" and ph["country_filter"] == "❌"
+    assert ph["login_result"] == "✅" and ph["access_result"] == "✅"
+
+
+async def test_check_connection_no_request_no_db(hass: HomeAssistant) -> None:
+    """Without a request (or database) the page still renders."""
+    entry = await _entry(hass)
+    ph = (await _open_check(hass, entry))["description_placeholders"]
+    assert ph["ip"] == "—"
+    assert ph["country"] == "—"
+    assert ph["geoip"] == "—"
+    assert ph["login_result"] == "⛔"
+    assert ph["access_result"] == "✅"  # no database: country filter fails open
+
+
+async def test_check_connection_submit_returns_to_menu(hass: HomeAssistant) -> None:
+    entry = await _entry(hass)
+    result = await _open_check(hass, entry)
+    with patch.object(hass.config_entries, "async_reload", AsyncMock()) as reload:
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"], {}
+        )
+    assert result["type"] is FlowResultType.MENU
+    assert result["step_id"] == "init"
+    reload.assert_not_called()
+    assert entry.options[CONF_ALLOWED_COUNTRIES] == ["NL"]
+
+
+async def test_check_connection_over_http(
+    hass: HomeAssistant, hass_client, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Through the real REST options flow, the forwarded client IP is used."""
+    from homeassistant.setup import async_setup_component
+
+    assert await async_setup_component(
+        hass,
+        "http",
+        {"http": {"use_x_forwarded_for": True, "trusted_proxies": ["127.0.0.1"]}},
+    )
+    assert await async_setup_component(hass, "config", {})
+    entry = await _entry(hass)
+    hass.data[DOMAIN].geoip = _FakeGeoIP({"203.0.113.7": "NL"})
+    client = await hass_client()
+    headers = {"X-Forwarded-For": "203.0.113.7"}
+
+    resp = await client.post(
+        "/api/config/config_entries/options/flow",
+        json={"handler": entry.entry_id},
+        headers=headers,
+    )
+    assert resp.status == 200
+    flow_id = (await resp.json())["flow_id"]
+    resp = await client.post(
+        f"/api/config/config_entries/options/flow/{flow_id}",
+        json={"next_step_id": "check_connection"},
+        headers=headers,
+    )
+    assert resp.status == 200
+    ph = (await resp.json())["description_placeholders"]
+    assert ph["ip"] == "203.0.113.7"
+    assert ph["country"] == "NL"
+    assert ph["login_result"] == "⛔"
+    assert ph["access_result"] == "✅"
+    # The check itself logs nothing (HA core's own debug lines are out of scope).
+    assert not [
+        r for r in caplog.records
+        if r.name.startswith("custom_components.ha_firewall")
+        and "203.0.113.7" in r.getMessage()
+    ]

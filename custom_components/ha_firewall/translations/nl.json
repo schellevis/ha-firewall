@@ -33,6 +33,7 @@
         "title": "Opties voor HA Firewall",
         "menu_options": {
           "settings": "Instellingen",
+          "check_connection": "Mijn verbinding controleren",
           "reset_unlock": "Nood-release opnieuw instellen"
         }
       },
@@ -43,6 +44,10 @@
           "trusted_networks": "Vertrouwde netwerken (IP of CIDR)",
           "unlock_minutes": "Duur nood-release (minuten)"
         }
+      },
+      "check_connection": {
+        "title": "Mijn verbinding controleren",
+        "description": "Wat de firewall ziet en beslist voor de browser die je nu gebruikt. Er wordt niets gewijzigd.\n\n**IP-adres:** `{ip}`\n**Land:** {country} (database: {geoip}; toegestaan: {allowed})\n\nLokaal netwerk: {local}\nVertrouwd netwerk: {trusted}\nTijdelijk ontgrendeld: {unlocked}\n\nLogin-lock aan: {login_lock}\nLandenfilter aan: {country_filter}\n\n**Loginpagina bereikbaar vanaf hier:** {login_result}\n**Rest van Home Assistant bereikbaar vanaf hier:** {access_result}\n\nLand — betekent dat de database dit adres niet kent (bijvoorbeeld Tailscale/CGNAT 100.64.0.0/10 of een VPN- of eigen Docker-subnet). Is dit je eigen netwerk en wordt het geblokkeerd, voeg het dan toe aan de vertrouwde netwerken onder Instellingen. Het IP-adres is het adres dat Home Assistant ziet: achter een reverse proxy of Docker-portmapping kan dat de proxy zijn, niet jij."
       },
       "reset_unlock": {
         "title": "Nood-release opnieuw instellen",

@@ -7,6 +7,7 @@ import pytest
 from custom_components.ha_firewall.rules import (
     Decision,
     Rule,
+    check,
     decide,
     is_login_path,
     is_unlock_path,
@@ -158,3 +159,85 @@ def test_unidentified_client(remote):
     assert consulted == []
     d, _ = run(remote, "/api/ha_firewall/unlock/x")
     assert d.allowed
+
+
+# --- check (dry run for one client) ---------------------------------------
+
+
+def run_check(remote, *, trusted=(), unlocked=(), login_lock=True,
+              country_filter=True, countries=None, allowed=frozenset({"NL"}),
+              use_lookup=True):
+    lookup = None
+    if use_lookup:
+        lookup = lambda ip: (countries or {}).get(str(ip))  # noqa: E731
+    return check(
+        remote=remote, trusted=parse_networks(trusted),
+        is_unlocked=lambda ip: str(ip) in unlocked,
+        login_lock=login_lock, country_filter=country_filter,
+        lookup_country=lookup, allowed_countries=allowed,
+    )
+
+
+def test_check_local():
+    c = run_check("172.17.0.1")
+    assert c.ip == ip_address("172.17.0.1")
+    assert c.local and not c.trusted and not c.unlocked
+    assert c.login.allowed and c.access.allowed
+
+
+def test_check_trusted():
+    c = run_check("100.64.1.2", trusted=["100.64.0.0/10"])
+    assert c.trusted and not c.local
+    assert c.login.allowed and c.access.allowed
+
+
+def test_check_unlocked():
+    c = run_check(PUBLIC_US, unlocked={PUBLIC_US}, countries=C)
+    assert c.unlocked
+    assert c.country == "US"
+    assert c.login.allowed and c.access.allowed
+
+
+def test_check_allowed_country_login_locked():
+    c = run_check(PUBLIC_NL, countries=C)
+    assert c.country == "NL"
+    assert c.login == Decision(False, Rule.LOGIN)
+    assert c.access.allowed
+
+
+def test_check_foreign():
+    c = run_check(PUBLIC_US, countries=C)
+    assert c.login == Decision(False, Rule.LOGIN)
+    assert c.access == Decision(False, Rule.COUNTRY, "US")
+
+
+def test_check_unknown_country():
+    c = run_check("100.64.1.2", countries=C)
+    assert c.country is None
+    assert c.access == Decision(False, Rule.COUNTRY, None)
+
+
+def test_check_switches_off():
+    c = run_check(PUBLIC_US, login_lock=False, country_filter=False, countries=C)
+    assert c.country == "US"  # still looked up for display
+    assert c.login.allowed and c.access.allowed
+
+
+def test_check_login_lock_off_country_blocks_login():
+    c = run_check(PUBLIC_US, login_lock=False, countries=C)
+    assert c.login == Decision(False, Rule.COUNTRY, "US")
+
+
+def test_check_no_database():
+    c = run_check(PUBLIC_US, use_lookup=False)
+    assert c.country is None
+    assert c.access.allowed
+
+
+@pytest.mark.parametrize("remote", [None, "garbage"])
+def test_check_unidentified(remote):
+    c = run_check(remote, countries=C)
+    assert c.ip is None
+    assert not (c.local or c.trusted or c.unlocked)
+    assert c.login == Decision(False, Rule.LOGIN)
+    assert c.access == Decision(False, Rule.COUNTRY, None)

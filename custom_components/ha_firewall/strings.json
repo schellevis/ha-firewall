@@ -33,6 +33,7 @@
         "title": "HA Firewall options",
         "menu_options": {
           "settings": "Settings",
+          "check_connection": "Check my connection",
           "reset_unlock": "Reset emergency unlock"
         }
       },
@@ -43,6 +44,10 @@
           "trusted_networks": "Trusted networks (IP or CIDR)",
           "unlock_minutes": "Emergency unlock duration (minutes)"
         }
+      },
+      "check_connection": {
+        "title": "Check my connection",
+        "description": "What the firewall sees and decides for the browser you are using now. Nothing is changed.\n\n**IP address:** `{ip}`\n**Country:** {country} (database: {geoip}; allowed: {allowed})\n\nLocal network: {local}\nTrusted network: {trusted}\nTemporarily unlocked: {unlocked}\n\nLogin lock on: {login_lock}\nCountry filter on: {country_filter}\n\n**Login page reachable from here:** {login_result}\n**Rest of Home Assistant reachable from here:** {access_result}\n\nCountry — means the database does not know this address (for example Tailscale/CGNAT 100.64.0.0/10 or a VPN or custom Docker subnet). If this is your own network and it is blocked, add it to the trusted networks under Settings. The IP address is the one Home Assistant sees: behind a reverse proxy or Docker port mapping that may be the proxy, not you."
       },
       "reset_unlock": {
         "title": "Reset emergency unlock",

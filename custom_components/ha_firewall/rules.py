@@ -98,3 +98,61 @@ def decide(
             return Decision(False, Rule.COUNTRY, country)
         return Decision(True, None, country)
     return Decision(True)
+
+
+# Representative paths for a dry run: one login path, one ordinary path.
+_CHECK_LOGIN_PATH = "/auth/login_flow"
+_CHECK_ACCESS_PATH = "/api/"
+
+
+@dataclass(frozen=True, slots=True)
+class Check:
+    """What the firewall would do with one client (dry run, no side effects)."""
+
+    ip: IPAddress | None
+    local: bool
+    trusted: bool
+    unlocked: bool
+    country: str | None
+    login: Decision
+    access: Decision
+
+
+def check(
+    *,
+    remote: str | None,
+    trusted: Sequence[IPNetwork],
+    is_unlocked: Callable[[IPAddress], bool],
+    login_lock: bool,
+    country_filter: bool,
+    lookup_country: Callable[[IPAddress], str | None] | None,
+    allowed_countries: frozenset[str],
+) -> Check:
+    """Evaluate a client with the real `decide` for a login and an ordinary path."""
+    ip = parse_ip(remote)
+    country = None
+    if ip is not None and lookup_country is not None:
+        country = lookup_country(ip)
+        country = country.upper() if country else None
+
+    def run(path: str) -> Decision:
+        return decide(
+            remote=remote,
+            path=path,
+            trusted=trusted,
+            is_unlocked=is_unlocked,
+            login_lock=login_lock,
+            country_filter=country_filter,
+            lookup_country=lookup_country,
+            allowed_countries=allowed_countries,
+        )
+
+    return Check(
+        ip=ip,
+        local=ip is not None and is_local(ip),
+        trusted=ip is not None and any(ip in n for n in trusted),
+        unlocked=ip is not None and is_unlocked(ip),
+        country=country,
+        login=run(_CHECK_LOGIN_PATH),
+        access=run(_CHECK_ACCESS_PATH),
+    )

@@ -57,6 +57,10 @@ If the threshold is disabled, a Repairs issue is shown. Failed unlock attempts t
 
 Options can be changed at any time and take effect with the next request; existing unlocks keep their expiry.
 
+### Check my connection (dry run)
+
+**Settings → Devices & services → HA Firewall → Configure → Check my connection** shows, for the browser you are using right now, the IP address Home Assistant sees (after reverse proxy / Docker / Remote UI), its GeoIP country, whether it counts as local, trusted or unlocked, and whether the login lock and the country filter would block it. It uses the same decision logic as the request hook with the live switches and settings, changes nothing and logs nothing. A country of `—` means the database does not know the address (e.g. Tailscale/CGNAT `100.64.0.0/10`); add such networks to **Trusted networks** if they are yours.
+
 ## Emergency access procedure
 
 1. If you have the switches exposed and reachable (e.g. via a local network), turn off **Login lock** / **Country filter**.

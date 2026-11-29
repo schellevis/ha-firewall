@@ -16,6 +16,7 @@ from homeassistant.config_entries import (
 )
 from homeassistant.core import callback
 from homeassistant.generated.countries import COUNTRIES
+from homeassistant.helpers.http import current_request
 from homeassistant.helpers.network import NoURLAvailableError, get_url
 from homeassistant.helpers.selector import (
     NumberSelector,
@@ -44,11 +45,18 @@ from .const import (
     MIN_UNLOCK_MINUTES,
     UNLOCK_PATH_PREFIX,
 )
-from .rules import parse_networks
-from .unlock import verify_totp
+from .rules import check, parse_networks
+from .runtime import FirewallRuntime
+from .unlock import UNLOCK_MANAGER_KEY, verify_totp
 
 CONF_CODE = "code"
 CONF_ENROLLED_COUNTER = "enrolled_counter"
+
+# Language-neutral markers for the connection check (placeholder values are
+# not translated; the surrounding text is).
+_YES, _NO = "\u2705", "\u274c"
+_BLOCKED = "\u26d4"
+_NONE = "\u2014"
 
 
 def _settings_schema(defaults: Mapping[str, Any]) -> probatio.Schema:
@@ -132,6 +140,21 @@ def _generate_qr_code(data: str) -> str:
                 "<svg",
             )
         )
+
+
+_CHECK_KEYS = (
+    "ip",
+    "country",
+    "geoip",
+    "allowed",
+    "local",
+    "trusted",
+    "unlocked",
+    "login_lock",
+    "country_filter",
+    "login_result",
+    "access_result",
+)
 
 
 class _TotpStepMixin:
@@ -236,8 +259,59 @@ class FirewallOptionsFlow(_TotpStepMixin, OptionsFlow):
     ) -> ConfigFlowResult:
         """Show the menu."""
         return self.async_show_menu(
-            step_id="init", menu_options=["settings", "reset_unlock"]
+            step_id="init",
+            menu_options=["settings", "check_connection", "reset_unlock"],
         )
+
+    async def async_step_check_connection(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Show what the firewall would do with the current client (dry run)."""
+        if user_input is not None:
+            return await self.async_step_init()
+        return self.async_show_form(
+            step_id="check_connection",
+            data_schema=probatio.Schema({}),
+            description_placeholders=self._connection_placeholders(),
+        )
+
+    def _connection_placeholders(self) -> dict[str, str]:
+        """Evaluate the requesting client with the live runtime; no side effects."""
+        rt: FirewallRuntime | None = self.hass.data.get(DOMAIN)
+        request = current_request.get()
+        remote = request.remote if request is not None else None
+        if rt is None:
+            return dict.fromkeys(_CHECK_KEYS, _NONE)
+        mgr = self.hass.data.get(UNLOCK_MANAGER_KEY)
+        geoip = rt.geoip
+        loaded = geoip is not None and geoip.loaded
+        s = rt.settings
+        result = check(
+            remote=remote,
+            trusted=s.trusted,
+            is_unlocked=mgr.is_unlocked if mgr is not None else (lambda _ip: False),
+            login_lock=rt.login_lock,
+            country_filter=rt.country_filter,
+            lookup_country=geoip.lookup if loaded else None,
+            allowed_countries=s.allowed_countries,
+        )
+
+        def mark(value: bool) -> str:
+            return _YES if value else _NO
+
+        return {
+            "ip": str(result.ip) if result.ip is not None else _NONE,
+            "country": result.country or _NONE,
+            "geoip": (geoip.month if loaded else None) or _NONE,
+            "allowed": ", ".join(sorted(s.allowed_countries)) or _NONE,
+            "local": mark(result.local),
+            "trusted": mark(result.trusted),
+            "unlocked": mark(result.unlocked),
+            "login_lock": mark(rt.login_lock),
+            "country_filter": mark(rt.country_filter),
+            "login_result": _YES if result.login.allowed else _BLOCKED,
+            "access_result": _YES if result.access.allowed else _BLOCKED,
+        }
 
     async def async_step_settings(
         self, user_input: dict[str, Any] | None = None
