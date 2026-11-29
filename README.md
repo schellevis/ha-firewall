@@ -113,4 +113,4 @@ PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest -p no:cacheprovider -q
 
 ## Publishing notes
 
-When publishing this repository, replace the `documentation` and `issue_tracker` placeholder URLs (`https://github.com/`) in `custom_components/ha_firewall/manifest.json` with the real project URLs (required by hassfest as valid URLs).
+The `documentation` and `issue_tracker` URLs in `custom_components/ha_firewall/manifest.json` point to this repository (`https://github.com/schellevis/ha-firewall`). Update them if the repository moves. The repository is private; to install it through HACS as a custom repository, HACS needs access to it.

@@ -208,4 +208,3 @@ integration is this monthly download (it reveals HA's own IP to DB-IP, nothing e
 - Minor: `UnlockResult.LIMITED` is unreachable (the view checks limits first).
 - Minor: the Dutch translation says "nood-release-URL"; "noodontgrendel-URL" reads better.
 - The compressed database download is buffered in memory (≤ 64 MiB).
-- `manifest.json` `documentation`/`issue_tracker` are placeholder URLs.
