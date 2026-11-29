@@ -1,3 +1,5 @@
+## Warning: experimental
+
 # HA Firewall
 
 A Home Assistant custom integration (domain `ha_firewall`) that filters HTTP requests to Home Assistant's own web server. Because [Nabu Casa Remote UI](https://www.nabucasa.com/) tunnels into the same aiohttp application and sets the real client IP as the transport peer address, the firewall applies equally to Nabu Casa traffic and to direct connections.
