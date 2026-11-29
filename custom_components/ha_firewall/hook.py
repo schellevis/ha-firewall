@@ -6,16 +6,22 @@ from collections.abc import Awaitable, Callable
 from html import escape
 import logging
 
-from aiohttp import web, web_app
+from aiohttp import hdrs, web, web_app
 from homeassistant.components.http.const import is_supervisor_unix_socket_request
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN, EVENT_BLOCKED, HOOK_INSTALLED_KEY
-from .rules import Rule, decide, parse_ip
+from .rules import Rule, decide, parse_ip, sanitize
 from .unlock import UNLOCK_MANAGER_KEY
 
 _LOGGER = logging.getLogger(__name__)
+
+# HA's own middlewares (components/http) the firewall must run inside. The
+# forwarded middleware is always installed; the ban middleware only with
+# `ip_ban_enabled` (the default).
+_FORWARDED_MIDDLEWARE = "forwarded_middleware"
+_OUTER_MIDDLEWARES = (_FORWARDED_MIDDLEWARE, "ban_middleware")
 
 MESSAGES = {
     Rule.LOGIN: "Login is only possible from your home network.",
@@ -55,6 +61,12 @@ def _never_unlocked(_ip: object) -> bool:
     return False
 
 
+def forwarded_for(request: web.Request) -> list[str]:
+    """Return the raw X-Forwarded-For entries of a request (all headers, in order)."""
+    headers = request.headers.getall(hdrs.X_FORWARDED_FOR, ())
+    return [addr for header in headers for addr in header.split(",")]
+
+
 def _build_middleware(hass: HomeAssistant) -> Callable[..., Awaitable[web.StreamResponse]]:
     """Create the firewall middleware bound to hass."""
 
@@ -81,6 +93,11 @@ def _build_middleware(hass: HomeAssistant) -> Callable[..., Awaitable[web.Stream
                 geoip.lookup if geoip is not None and geoip.loaded else None
             ),
             allowed_countries=s.allowed_countries,
+            forwarded_for=(
+                forwarded_for(request)
+                if hdrs.X_FORWARDED_FOR in request.headers
+                else ()
+            ),
         )
         if decision.allowed:
             return await handler(request)
@@ -89,15 +106,19 @@ def _build_middleware(hass: HomeAssistant) -> Callable[..., Awaitable[web.Stream
         assert rule is not None
         ip = parse_ip(request.remote)
         ip_str = str(ip) if ip is not None else "unknown"
+        # Attacker-controlled values: escape control characters, bound length.
+        path = sanitize(request.path)
+        country = sanitize(decision.country, 8)
         now = dt_util.utcnow()
-        if rt.stats.record(ip_str, decision.country, rule.value, request.path, now):
+        stats = rt.stats
+        if stats.record(ip_str, country, rule.value, path or "", now):
             hass.bus.async_fire(
                 EVENT_BLOCKED,
                 {
                     "ip": ip_str,
-                    "country": decision.country,
-                    "path": request.path,
-                    "method": request.method,
+                    "country": country,
+                    "path": path,
+                    "method": sanitize(request.method, 16),
                     "rule": rule.value,
                 },
             )
@@ -105,12 +126,51 @@ def _build_middleware(hass: HomeAssistant) -> Callable[..., Awaitable[web.Stream
                 "Blocked %s request from %s (%s) to %s",
                 rule.value,
                 ip_str,
-                decision.country,
-                request.path,
+                country,
+                path,
             )
+            if suppressed := stats.take_suppressed():
+                _LOGGER.warning(
+                    "HA Firewall: %d further blocked requests were not logged "
+                    "individually (rate limit); see the blocked-today sensor",
+                    suppressed,
+                )
         return _block_response(request, rule)
 
     return firewall_middleware
+
+
+def _effective_order(app: web.Application) -> list[str]:
+    """Middleware names from innermost to outermost (as aiohttp will chain them)."""
+    if app.frozen:
+        return [getattr(m, "__name__", "") for m, _ in app._middlewares_handlers]  # noqa: SLF001
+    # _prepare_middleware reverses the public list: the last one is innermost.
+    return [getattr(m, "__name__", "") for m in reversed(app.middlewares)]
+
+
+def hook_order_ok(hass: HomeAssistant) -> bool:
+    """Self-check: the firewall runs inside HA's forwarded and ban middlewares.
+
+    If the firewall ran before the forwarded middleware, `request.remote`
+    would be the proxy address. The forwarded-chain check in `rules` makes
+    that fail closed, but the ordering is still reported as broken.
+    """
+    try:
+        names = _effective_order(hass.http.app)
+    except (AttributeError, TypeError) as err:
+        _LOGGER.error("HA Firewall: cannot verify the middleware order: %s", err)
+        return False
+    if "firewall_middleware" not in names or _FORWARDED_MIDDLEWARE not in names:
+        _LOGGER.error("HA Firewall: unexpected middleware chain: %s", names)
+        return False
+    ours = names.index("firewall_middleware")
+    for outer in _OUTER_MIDDLEWARES:
+        if outer in names and names.index(outer) < ours:
+            _LOGGER.error(
+                "HA Firewall: request hook is not inside %s (order: %s)", outer, names
+            )
+            return False
+    return True
 
 
 def install_hook(hass: HomeAssistant) -> bool:

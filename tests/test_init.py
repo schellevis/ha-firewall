@@ -12,9 +12,18 @@ from unittest.mock import AsyncMock, patch
 
 from aiohttp import web
 from homeassistant.components.http import HomeAssistantView
+from homeassistant.auth.const import GROUP_ID_USER
 from homeassistant.config_entries import ConfigEntryDisabler, ConfigEntryState
-from homeassistant.const import EVENT_HOMEASSISTANT_STOP, STATE_OFF, STATE_ON
-from homeassistant.core import HomeAssistant, State
+from homeassistant.const import (
+    EVENT_HOMEASSISTANT_STOP,
+    STATE_OFF,
+    STATE_ON,
+    STATE_UNAVAILABLE,
+    EntityCategory,
+)
+from homeassistant.core import Context, HomeAssistant, State
+from homeassistant.exceptions import Unauthorized
+from homeassistant.helpers import entity_registry as er
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.restore_state import async_get as async_get_restore
@@ -23,6 +32,7 @@ from homeassistant.util import dt as dt_util
 import pyotp
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
+    MockUser,
     async_fire_time_changed,
     mock_restore_cache,
     mock_restore_cache_with_extra_data,
@@ -68,10 +78,13 @@ class FakeGeoIP:
         return self.mapping.get(str(ip))
 
     def close(self) -> None:
-        pass
+        self.closed = True
 
     def async_add_listener(self, cb):
         return lambda: None
+
+    async def async_update(self, now=None) -> bool:
+        return False
 
 
 class _TestView(HomeAssistantView):
@@ -199,6 +212,55 @@ async def test_switches_toggle_runtime(hass: HomeAssistant) -> None:
         "switch", "turn_on", {"entity_id": LOGIN_LOCK}, blocking=True
     )
     assert rt.login_lock is True
+
+
+async def test_switches_admin_only(
+    hass: HomeAssistant, hass_admin_user: MockUser
+) -> None:
+    """Ordinary users cannot turn the firewall off; admins and automations can (#2)."""
+    await _setup(hass)
+    rt = hass.data[DOMAIN]
+    user_group = await hass.auth.async_get_group(GROUP_ID_USER)
+    user = MockUser(groups=[user_group]).add_to_hass(hass)
+    assert not user.is_admin
+    for service in ("turn_off", "toggle"):
+        with pytest.raises(Unauthorized):
+            await hass.services.async_call(
+                "switch",
+                service,
+                {"entity_id": LOGIN_LOCK},
+                blocking=True,
+                context=Context(user_id=user.id),
+            )
+    assert rt.login_lock is True
+    assert hass.states.get(LOGIN_LOCK).state == STATE_ON
+
+    await hass.services.async_call(
+        "switch",
+        "turn_off",
+        {"entity_id": COUNTRY_FILTER},
+        blocking=True,
+        context=Context(user_id=hass_admin_user.id),
+    )
+    assert rt.country_filter is False
+    with pytest.raises(Unauthorized):
+        await hass.services.async_call(
+            "switch",
+            "turn_on",
+            {"entity_id": COUNTRY_FILTER},
+            blocking=True,
+            context=Context(user_id=user.id),
+        )
+    assert rt.country_filter is False
+    # No user (automation, script, internal call).
+    await hass.services.async_call(
+        "switch", "turn_on", {"entity_id": COUNTRY_FILTER}, blocking=True
+    )
+    assert rt.country_filter is True
+
+    registry = er.async_get(hass)
+    for entity_id in (LOGIN_LOCK, COUNTRY_FILTER):
+        assert registry.async_get(entity_id).entity_category is EntityCategory.CONFIG
 
 
 async def test_switch_restore_off(hass: HomeAssistant) -> None:
@@ -364,13 +426,16 @@ async def test_block_during_reload_gap(hass: HomeAssistant, hass_client_no_auth)
 
     started = asyncio.Event()
     release = asyncio.Event()
+    from custom_components import ha_firewall as module
 
-    async def slow_load(self) -> bool:
+    original = module._async_get_manager
+
+    async def slow_get_manager(hass_, entry_):
         started.set()
         await release.wait()
-        return False
+        return await original(hass_, entry_)
 
-    with patch("custom_components.ha_firewall.geoip.GeoIPDatabase.async_load", slow_load):
+    with patch.object(module, "_async_get_manager", slow_get_manager):
         task = hass.async_create_task(hass.config_entries.async_reload(entry.entry_id))
         await started.wait()
         assert hass.data[DOMAIN] is old_rt
@@ -382,6 +447,7 @@ async def test_block_during_reload_gap(hass: HomeAssistant, hass_client_no_auth)
 
     new_rt = hass.data[DOMAIN]
     assert new_rt is not old_rt
+    assert new_rt.geoip is old_rt.geoip  # the working reader is kept
     assert new_rt.stats is old_rt.stats
     assert new_rt.stats.count == 2
     assert hass.states.get(BLOCKED).state == "2"
@@ -451,7 +517,108 @@ async def test_hook_failed_issue(hass: HomeAssistant) -> None:
     issue = _issue(hass, ISSUE_HOOK)
     assert issue is not None
     assert issue.severity is ir.IssueSeverity.ERROR
-    assert hass.states.get(LOGIN_LOCK) is not None
+    # Nothing is enforced: the switches must not look healthy (#11).
+    assert hass.states.get(LOGIN_LOCK).state == STATE_UNAVAILABLE
+    assert hass.states.get(COUNTRY_FILTER).state == STATE_UNAVAILABLE
+
+    # A later reload that succeeds clears the issue and the switches recover.
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert _issue(hass, ISSUE_HOOK) is None
+    assert hass.states.get(LOGIN_LOCK).state == STATE_ON
+
+
+async def test_hook_order_issue(hass: HomeAssistant) -> None:
+    """A failed order self-check raises the hook issue (#8)."""
+    await _setup_http(hass)
+    entry = _make_entry()
+    entry.add_to_hass(hass)
+    with patch("custom_components.ha_firewall.hook_order_ok", return_value=False):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+    assert _issue(hass, ISSUE_HOOK) is not None
+    # The hook is installed and still enforces (forwarded requests fail closed).
+    assert hass.states.get(LOGIN_LOCK).state == STATE_ON
+
+
+async def test_hook_order_ok_no_issue(hass: HomeAssistant) -> None:
+    """The real setup passes the order self-check."""
+    await _setup(hass)
+    assert _issue(hass, ISSUE_HOOK) is None
+
+
+async def test_setup_invalid_options_fails_safe(
+    hass: HomeAssistant, hass_client_no_auth, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Invalid stored options still install the firewall with safe fallbacks (#14)."""
+    entry = await _setup(
+        hass,
+        **{
+            CONF_TRUSTED_NETWORKS: ["not-a-network", "198.51.100.0/24"],
+            CONF_UNLOCK_MINUTES: "abc",
+            CONF_ALLOWED_COUNTRIES: "NL",
+        },
+    )
+    assert entry.state is ConfigEntryState.LOADED
+    assert "invalid options" in caplog.text
+    s = hass.data[DOMAIN].settings
+    assert s.allowed_countries == frozenset({"NL"})
+    assert [str(n) for n in s.trusted] == ["198.51.100.0/24"]
+    assert s.unlock_minutes == 60
+    _fake_geoip(hass)
+    client = await hass_client_no_auth()
+    assert (await client.get("/api/hafw_test", headers=_xff(FOREIGN))).status == 403
+    assert (await client.get("/api/hafw_test", headers=_xff("198.51.100.9"))).status == 200
+
+
+@pytest.mark.parametrize(("minutes", "expected"), [(0, 5), (2000, 1440), ("30", 30)])
+async def test_setup_clamps_minutes(hass: HomeAssistant, minutes, expected) -> None:
+    """unlock_minutes from storage is clamped server-side (#15)."""
+    await _setup(hass, **{CONF_UNLOCK_MINUTES: minutes})
+    assert hass.data[DOMAIN].settings.unlock_minutes == expected
+
+
+async def test_options_update_type_error_keeps_settings(hass: HomeAssistant) -> None:
+    """Malformed options written via the API keep the previous settings."""
+    entry = await _setup(hass)
+    rt = hass.data[DOMAIN]
+    before = rt.settings
+    hass.config_entries.async_update_entry(
+        entry, options={**entry.options, CONF_ALLOWED_COUNTRIES: 5}
+    )
+    await hass.async_block_till_done()
+    assert rt.settings is before
+
+
+async def test_migrate_future_version_refused(hass: HomeAssistant) -> None:
+    """An entry from a newer version is not set up (#23)."""
+    await _setup_http(hass)
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        version=2,
+        data={CONF_UNLOCK_ID: UID, CONF_TOTP_SECRET: SECRET, "enrolled_counter": 0},
+        options={},
+    )
+    entry.add_to_hass(hass)
+    assert not await hass.config_entries.async_setup(entry.entry_id)
+    assert entry.state is ConfigEntryState.MIGRATION_ERROR
+
+
+async def test_missing_enrolled_counter(hass: HomeAssistant) -> None:
+    """Without a stored enrollment step, only codes newer than now are accepted."""
+    await _setup_http(hass)
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_UNLOCK_ID: UID, CONF_TOTP_SECRET: SECRET},
+        options={},
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    mgr = hass.data[UNLOCK_MANAGER_KEY]
+    ip = ip_address("198.51.100.1")
+    assert (await mgr.async_try_unlock(ip, _code(SECRET)))[0] is UnlockResult.INVALID
+    assert (await mgr.async_try_unlock(ip, _code(SECRET, 1)))[0] is UnlockResult.OK
 
 
 # --- end to end --------------------------------------------------------------
@@ -598,7 +765,7 @@ async def test_same_secret_reload_during_write(hass: HomeAssistant) -> None:
     ip = ip_address("198.51.100.1")
     limited_ip = ip_address("198.51.100.77")
     for _ in range(5):
-        mgr.record_id_failure(limited_ip)
+        mgr.record_code_failure(limited_ip)
     assert mgr.limited(limited_ip)
     code = _code(SECRET)
 
@@ -637,15 +804,23 @@ async def test_rotation_during_write(hass: HomeAssistant, freezer) -> None:
 
         form = await _open_options(hass, entry, "reset_unlock")
         new_secret = form["description_placeholders"]["secret"]
-        result = await hass.config_entries.options.async_configure(
-            form["flow_id"], {"code": pyotp.TOTP(new_secret).generate_otp(int(time.time() // 30))}
+        configure = asyncio.ensure_future(
+            hass.config_entries.options.async_configure(
+                form["flow_id"],
+                {"code": pyotp.TOTP(new_secret).generate_otp(int(time.time() // 30))},
+            )
         )
-        assert result["type"] is FlowResultType.CREATE_ENTRY
-        for _ in range(20):  # the reload is waiting for the old manager's lock
+        for _ in range(20):  # the reset waits for the old manager's lock
             await asyncio.sleep(0)
+        assert not configure.done()  # not acknowledged before revocation
         assert hass.data[UNLOCK_MANAGER_KEY] is old_mgr
         release.set()
         assert (await unlock)[0] is UnlockResult.OK
+        result = await configure
+        assert result["type"] is FlowResultType.CREATE_ENTRY
+        # Acknowledged only after the old manager is retired and its grants revoked.
+        assert old_mgr.retired
+        assert not old_mgr.is_unlocked(ip)
         await hass.async_block_till_done()
 
     new_mgr = hass.data[UNLOCK_MANAGER_KEY]
@@ -669,6 +844,54 @@ async def test_rotation_during_write(hass: HomeAssistant, freezer) -> None:
         "secret_id": secret_id(new_secret),
         "last_used_counter": int(time.time() // 30),
     }
+
+
+async def test_reset_recovers_corrupt_record(hass: HomeAssistant) -> None:
+    """A verified reset starts a fresh record generation (#10)."""
+    record = Path(hass.config.path(".storage", "ha_firewall.unlock"))
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text("null")
+    entry = await _setup(hass)
+    assert hass.data[UNLOCK_MANAGER_KEY].unavailable
+
+    form = await _open_options(hass, entry, "reset_unlock")
+    new_secret = form["description_placeholders"]["secret"]
+    counter = int(time.time() // 30)
+    result = await hass.config_entries.options.async_configure(
+        form["flow_id"], {"code": pyotp.TOTP(new_secret).generate_otp(counter)}
+    )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done()
+    mgr = hass.data[UNLOCK_MANAGER_KEY]
+    assert not mgr.unavailable
+    assert json.loads(record.read_text())["data"] == {
+        "secret_id": secret_id(new_secret),
+        "last_used_counter": counter,
+    }
+    ip = ip_address("198.51.100.1")
+    assert (await mgr.async_try_unlock(ip, _code(new_secret, 1)))[0] is UnlockResult.OK
+
+
+async def test_reset_revokes_before_ack(hass: HomeAssistant, hass_client_no_auth) -> None:
+    """When the reset flow returns, old grants and the old URL are already dead (#12)."""
+    entry = await _setup(hass)
+    _fake_geoip(hass)
+    client = await hass_client_no_auth()
+    resp = await client.post(UNLOCK_URL, data={"code": _code(SECRET)}, headers=_xff(FOREIGN))
+    assert resp.status == 200
+    assert (await client.get("/api/hafw_test", headers=_xff(FOREIGN))).status == 200
+
+    form = await _open_options(hass, entry, "reset_unlock")
+    new_secret = form["description_placeholders"]["secret"]
+    with patch.object(hass.config_entries, "async_reload", AsyncMock()) as reload:
+        result = await hass.config_entries.options.async_configure(
+            form["flow_id"], {"code": _code(new_secret)}
+        )
+        assert result["type"] is FlowResultType.CREATE_ENTRY
+        # Even if the reload never happens (or fails), revocation is done.
+        assert (await client.get("/api/hafw_test", headers=_xff(FOREIGN))).status == 403
+        assert (await client.get(UNLOCK_URL, headers=_xff(FOREIGN))).status == 404
+    reload.assert_called()
 
 
 # --- disable and remove --------------------------------------------------------

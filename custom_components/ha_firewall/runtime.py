@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 
 from homeassistant.util import dt as dt_util
 
-from .const import BLOCK_LOG_INTERVAL
+from .const import BLOCK_EMIT_LIMIT, BLOCK_EMIT_WINDOW, BLOCK_LOG_INTERVAL
 from .rules import IPNetwork
 
 if TYPE_CHECKING:
@@ -40,11 +40,19 @@ class BlockStats:
     last_blocked_at: datetime | None = None
     last_logged: dict[tuple[str, str], datetime] = field(default_factory=dict)
     listeners: list[Callable[[], None]] = field(default_factory=list)
+    # Global emission budget (independent of the source address).
+    emit_window_start: datetime | None = None
+    emit_count: int = 0
+    suppressed: int = 0
 
     def record(
         self, ip: str, country: str | None, rule: str, path: str, now: datetime
     ) -> bool:
-        """Record a block; return True if an event/log line should be emitted."""
+        """Record a block; return True if an event/log line should be emitted.
+
+        `path` and `country` must already be sanitized by the caller
+        (`rules.sanitize`; escaping twice would double the backslashes).
+        """
         if self.day is None:
             self.day = dt_util.as_local(now).date()
         self.count += 1
@@ -66,6 +74,8 @@ class BlockStats:
         key = (ip, rule)
         emit = key not in last_logged
         if emit:
+            emit = self._take_emit_budget(now)
+        if emit:
             last_logged[key] = now
             while len(last_logged) > MAX_TRACKED_BLOCKS:
                 del last_logged[next(iter(last_logged))]
@@ -73,6 +83,25 @@ class BlockStats:
         for listener in list(self.listeners):
             listener()
         return emit
+
+    def _take_emit_budget(self, now: datetime) -> bool:
+        """Consume one unit of the global emission budget (fixed window)."""
+        start = self.emit_window_start
+        if start is None or not start <= now < start + BLOCK_EMIT_WINDOW:
+            self.emit_window_start = now
+            self.emit_count = 0
+        if self.emit_count >= BLOCK_EMIT_LIMIT:
+            # Not marked in last_logged, so the source can still be logged
+            # once the budget allows it again.
+            self.suppressed += 1
+            return False
+        self.emit_count += 1
+        return True
+
+    def take_suppressed(self) -> int:
+        """Return and clear the number of emissions dropped by the budget."""
+        suppressed, self.suppressed = self.suppressed, 0
+        return suppressed
 
     def reset(self) -> None:
         """Reset the daily counter (the throttle map is kept)."""
@@ -97,3 +126,4 @@ class FirewallRuntime:
     country_filter: bool = True
     geoip: GeoIPDatabase | None = None
     stats: BlockStats = field(default_factory=BlockStats)
+    hook_installed: bool = True

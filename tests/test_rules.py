@@ -13,6 +13,8 @@ from custom_components.ha_firewall.rules import (
     is_unlock_path,
     parse_ip,
     parse_networks,
+    resolve_client,
+    sanitize,
 )
 
 
@@ -241,3 +243,96 @@ def test_check_unidentified(remote):
     assert not (c.local or c.trusted or c.unlocked)
     assert c.login == Decision(False, Rule.LOGIN)
     assert c.access == Decision(False, Rule.COUNTRY, None)
+
+
+# --- forwarded chain (private hop after an outside address) ------------------
+
+
+@pytest.mark.parametrize(
+    ("remote", "chain", "expected"),
+    [
+        ("203.0.113.5", [], "203.0.113.5"),
+        ("10.0.0.1", [], "10.0.0.1"),
+        ("10.0.0.1", ["10.0.0.1"], "10.0.0.1"),
+        ("192.168.1.10", ["192.168.1.10", " 172.30.33.5"], "192.168.1.10"),
+        # a local "client" with an outside address in the chain is an
+        # intermediate hop or a spoofed claim: unidentified
+        ("10.0.0.1", ["8.8.8.8", " 10.0.0.1"], None),
+        ("10.0.0.1", ["8.8.8.8", "10.0.0.1", "127.0.0.1"], None),
+        ("::ffff:10.0.0.1", ["1.1.1.1", "::ffff:10.0.0.1"], None),
+        ("10.0.0.1", ["garbage", "10.0.0.1"], None),
+        # an outside client is unaffected (not upgraded, not downgraded)
+        ("203.0.113.5", ["10.0.0.1", "203.0.113.5"], "203.0.113.5"),
+        # hook running before HA's forwarded middleware: remote = proxy
+        ("127.0.0.1", ["8.8.8.8"], None),
+    ],
+)
+def test_resolve_client(remote, chain, expected) -> None:
+    ip = resolve_client(remote, chain, [])
+    assert ip == (ip_address(expected) if expected else None)
+
+
+def test_resolve_client_trusted_network() -> None:
+    """A trusted-network claim is subject to the same chain check."""
+    trusted = parse_networks(["198.51.100.0/24"])
+    assert resolve_client("198.51.100.7", ["198.51.100.7"], trusted) == ip_address(
+        "198.51.100.7"
+    )
+    assert resolve_client("198.51.100.7", ["10.1.2.3", "198.51.100.7"], trusted) == (
+        ip_address("198.51.100.7")
+    )
+    assert resolve_client("198.51.100.7", ["8.8.8.8", "198.51.100.7"], trusted) is None
+
+
+def test_decide_private_hop_blocked() -> None:
+    """XFF `8.8.8.8, 10.0.0.1`: neither local nor allowed; both rules apply."""
+    for path, rule in (("/", Rule.COUNTRY), ("/auth/login_flow", Rule.LOGIN)):
+        d = decide(
+            remote="10.0.0.1", path=path, trusted=[], is_unlocked=lambda _ip: True,
+            login_lock=True, country_filter=True,
+            lookup_country=lambda _ip: "NL", allowed_countries=frozenset({"NL"}),
+            forwarded_for=["8.8.8.8", "10.0.0.1"],
+        )
+        assert d == Decision(False, rule, None)
+
+
+def test_check_uses_chain() -> None:
+    """The dry run applies the same forwarded-chain rule."""
+    c = check(
+        remote="10.0.0.1", trusted=[], is_unlocked=lambda _ip: False,
+        login_lock=True, country_filter=True, lookup_country=lambda _ip: "NL",
+        allowed_countries=frozenset({"NL"}), forwarded_for=["8.8.8.8", "10.0.0.1"],
+    )
+    assert c.ip is None
+    assert not c.local
+    assert not c.login.allowed
+    assert not c.access.allowed
+
+
+# --- sanitize ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (None, None),
+        ("/api/states", "/api/states"),
+        ("/a\r\nFAKE LINE", "/a\\r\\nFAKE LINE"),
+        ("/x\x1b[31mred", "/x\\x1b[31mred"),
+        ("/ sep‮", "/\\u2028sep\\u202e"),
+        ("/back\\slash", "/back\\\\slash"),
+        ("/ünïcode/日本", "/ünïcode/日本"),
+    ],
+)
+def test_sanitize(value, expected) -> None:
+    assert sanitize(value) == expected
+
+
+def test_sanitize_bounded() -> None:
+    out = sanitize("/" + "a" * 5000)
+    assert out is not None
+    assert len(out) <= 203
+    assert out.endswith("...")
+    out = sanitize("\r" * 5000)
+    assert out is not None and len(out) <= 203
+    assert "\r" not in out

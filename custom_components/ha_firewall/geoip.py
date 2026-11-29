@@ -212,6 +212,10 @@ class GeoIPDatabase:
         data: bytes | None = None
         month = current
         for year, mon in candidates:
+            if self._reader is not None and self._month == f"{year:04d}-{mon:02d}":
+                # The current month is not published (yet) and the fallback
+                # month is already installed: nothing to download.
+                return False
             url = GEOIP_URL.format(year=year, month=mon)
             try:
                 data = await self._fetch(session, url)

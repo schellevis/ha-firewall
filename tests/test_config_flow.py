@@ -8,6 +8,7 @@ import time
 from unittest.mock import AsyncMock, patch
 
 from homeassistant.config_entries import SOURCE_USER
+from multidict import CIMultiDict
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.util import dt as dt_util
@@ -340,7 +341,7 @@ async def test_check_connection_verdicts(
 
     entry = await _entry(hass)
     hass.data[DOMAIN].geoip = _FakeGeoIP({"203.0.113.5": "US", "203.0.113.7": "NL"})
-    token = current_request.set(SimpleNamespace(remote=remote))
+    token = current_request.set(SimpleNamespace(remote=remote, headers=CIMultiDict()))
     try:
         result = await _open_check(hass, entry)
     finally:
@@ -365,7 +366,7 @@ async def test_check_connection_trusted_and_switches(hass: HomeAssistant) -> Non
     rt.geoip = _FakeGeoIP({})
     rt.login_lock = False
     rt.country_filter = False
-    token = current_request.set(SimpleNamespace(remote="100.64.1.2"))
+    token = current_request.set(SimpleNamespace(remote="100.64.1.2", headers=CIMultiDict()))
     try:
         ph = (await _open_check(hass, entry))["description_placeholders"]
     finally:
@@ -439,3 +440,40 @@ async def test_check_connection_over_http(
         if r.name.startswith("custom_components.ha_firewall")
         and "203.0.113.7" in r.getMessage()
     ]
+
+
+@pytest.mark.parametrize(
+    ("minutes", "expected"), [(0, 5), (-10, 5), (2000, 1440), ("45", 45), ("x", 60)]
+)
+def test_validate_settings_clamps_minutes(minutes, expected) -> None:
+    """API writes cannot store an out-of-range unlock duration (#15)."""
+    from custom_components.ha_firewall.config_flow import _validate_settings
+
+    cleaned, errors = _validate_settings(
+        {CONF_ALLOWED_COUNTRIES: ["NL"], CONF_TRUSTED_NETWORKS: [], CONF_UNLOCK_MINUTES: minutes}
+    )
+    assert errors == {}
+    assert cleaned[CONF_UNLOCK_MINUTES] == expected
+
+
+async def test_check_connection_private_hop(hass: HomeAssistant) -> None:
+    """The dry run shows a spoofed private hop as unidentified and blocked."""
+    from types import SimpleNamespace
+
+    from homeassistant.helpers.http import current_request
+
+    entry = await _entry(hass)
+    hass.data[DOMAIN].geoip = _FakeGeoIP({"8.8.8.8": "NL"})
+    request = SimpleNamespace(
+        remote="10.0.0.1",
+        headers=CIMultiDict({"X-Forwarded-For": "8.8.8.8, 10.0.0.1"}),
+    )
+    token = current_request.set(request)
+    try:
+        ph = (await _open_check(hass, entry))["description_placeholders"]
+    finally:
+        current_request.reset(token)
+    assert ph["ip"] == "—"
+    assert ph["local"] == "❌"
+    assert ph["login_result"] == "⛔"
+    assert ph["access_result"] == "⛔"

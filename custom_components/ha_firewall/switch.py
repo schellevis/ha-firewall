@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from typing import Any
 
+from homeassistant.auth.permissions.const import POLICY_CONTROL
 from homeassistant.components.switch import SwitchEntity
-from homeassistant.const import STATE_OFF, STATE_ON
+from homeassistant.const import STATE_OFF, STATE_ON, EntityCategory
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import Unauthorized, UnknownUser
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
@@ -32,10 +34,17 @@ async def async_setup_entry(
 
 
 class FirewallSwitch(SwitchEntity, RestoreEntity):
-    """A switch writing one rule flag of the runtime."""
+    """A switch writing one rule flag of the runtime.
+
+    Turning a rule on or off is an administrative action: Home Assistant only
+    checks entity-control permission for switch services (which ordinary
+    users have), so the switch itself rejects calls by non-admin users.
+    Calls without a user (automations, scripts, internal) are allowed.
+    """
 
     _attr_has_entity_name = True
     _attr_should_poll = False
+    _attr_entity_category = EntityCategory.CONFIG
 
     def __init__(
         self,
@@ -54,6 +63,11 @@ class FirewallSwitch(SwitchEntity, RestoreEntity):
         self._attr_device_info = device_info(entry)
 
     @property
+    def available(self) -> bool:
+        """Unavailable when the request hook is not installed (nothing enforced)."""
+        return self._runtime.hook_installed
+
+    @property
     def is_on(self) -> bool:
         """Return True if the rule is active."""
         return bool(getattr(self._runtime, self._attribute))
@@ -65,12 +79,27 @@ class FirewallSwitch(SwitchEntity, RestoreEntity):
         if last is not None and last.state in (STATE_ON, STATE_OFF):
             setattr(self._runtime, self._attribute, last.state == STATE_ON)
 
+    async def _async_require_admin(self) -> None:
+        """Raise Unauthorized unless the calling user (if any) is an admin."""
+        context = self._context
+        if context is None or context.user_id is None:
+            return
+        user = await self.hass.auth.async_get_user(context.user_id)
+        if user is None:
+            raise UnknownUser(context=context, entity_id=self.entity_id)
+        if not user.is_admin:
+            raise Unauthorized(
+                context=context, entity_id=self.entity_id, permission=POLICY_CONTROL
+            )
+
     async def async_turn_on(self, **kwargs: Any) -> None:
-        """Turn the rule on."""
+        """Turn the rule on (admin only)."""
+        await self._async_require_admin()
         setattr(self._runtime, self._attribute, True)
         self.async_write_ha_state()
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        """Turn the rule off."""
+        """Turn the rule off (admin only)."""
+        await self._async_require_admin()
         setattr(self._runtime, self._attribute, False)
         self.async_write_ha_state()

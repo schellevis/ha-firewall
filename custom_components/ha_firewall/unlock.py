@@ -4,17 +4,19 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 from enum import StrEnum
 import hashlib
 import hmac
 from html import escape
 from http import HTTPStatus
-from ipaddress import ip_address
+from ipaddress import IPv4Address, IPv6Address, IPv6Network, ip_address
 import logging
 import os
-from typing import Any
+import re
+import time
+from typing import Any, Final
 
 from aiohttp import web
 from homeassistant.components import persistent_notification
@@ -23,7 +25,6 @@ from homeassistant.components.http.ban import (
     KEY_BAN_MANAGER,
     KEY_FAILED_LOGIN_ATTEMPTS,
     KEY_LOGIN_THRESHOLD,
-    process_success_login,
 )
 from homeassistant.components.http.const import KEY_HASS
 from homeassistant.core import HomeAssistant
@@ -34,18 +35,34 @@ from homeassistant.util import dt as dt_util
 from homeassistant.util.json import load_json
 import pyotp
 
-from .const import EVENT_UNLOCKED, LIMIT_GLOBAL, LIMIT_PER_IP, LIMIT_WINDOW
-from .rules import IPAddress, parse_ip
+from .const import (
+    EVENT_UNLOCKED,
+    LIMIT_GLOBAL,
+    LIMIT_GLOBAL_HARD,
+    LIMIT_PER_IP,
+    LIMIT_WINDOW,
+    MIN_UNLOCK_MINUTES,
+)
+from .rules import IPAddress, clamp_minutes, parse_ip
 
 _LOGGER = logging.getLogger(__name__)
 
 UNLOCK_MANAGER_KEY = "ha_firewall_unlock_manager"
 RECORD_KEY = "ha_firewall.unlock"
 RECORD_FILE = "ha_firewall.unlock"
+RECORD_VERSION = 1
+RECORD_MINOR_VERSION = 1
 TOTP_STEP = 30
 MAX_TRACKED_IPS = 10_000
+IPV6_SOURCE_PREFIX = 64  # one IPv6 "host" for the limiter
 
 NOTIFICATION_ID_BAN = "ip-ban"
+NOTIFICATION_ID_ATTACK = "ha_firewall_unlock_attack"
+
+_MISSING: Final = object()
+_SECRET_ID_RE = re.compile(r"[0-9a-f]{16}")
+
+type Source = IPv4Address | IPv6Network
 
 
 class UnlockResult(StrEnum):
@@ -95,21 +112,68 @@ async def _async_write_record(
     await hass.async_add_executor_job(_save_record, path, envelope)
 
 
+def _record_envelope(sid: str, counter: int) -> dict[str, Any]:
+    return {
+        "version": RECORD_VERSION,
+        "minor_version": RECORD_MINOR_VERSION,
+        "key": RECORD_KEY,
+        "data": {"secret_id": sid, "last_used_counter": counter},
+    }
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def _valid_record(raw: Any) -> bool:
-    """Return True if raw has the Store envelope shape and expected data."""
+    """Return True if raw is a record envelope this version can trust."""
     if not isinstance(raw, dict):
         return False
-    if not all(k in raw for k in ("version", "minor_version", "key", "data")):
+    if raw.get("key") != RECORD_KEY or raw.get("version") != RECORD_VERSION:
         return False
-    data = raw["data"]
+    minor = raw.get("minor_version")
+    if not _is_int(minor) or minor < 1:
+        return False
+    data = raw.get("data")
     if not isinstance(data, dict):
         return False
+    sid = data.get("secret_id")
     counter = data.get("last_used_counter")
     return (
-        isinstance(data.get("secret_id"), str)
-        and isinstance(counter, int)
-        and not isinstance(counter, bool)
+        isinstance(sid, str)
+        and _SECRET_ID_RE.fullmatch(sid) is not None
+        and _is_int(counter)
+        and counter >= 0
     )
+
+
+async def async_write_fresh_record(
+    hass: HomeAssistant, totp_secret: str, counter: int
+) -> None:
+    """Start a new record generation for a verified (rotated) secret.
+
+    Replaces any previous record, including an unreadable one, so a verified
+    reset recovers a corrupt record. Raises on failure.
+    """
+    await _async_write_record(
+        hass,
+        hass.config.path(".storage", RECORD_FILE),
+        _record_envelope(secret_id(totp_secret), max(counter, 0)),
+    )
+
+
+def limiter_source(ip: IPAddress) -> Source:
+    """Limiter bucket: an IPv4 address, or the /64 of an IPv6 address."""
+    if isinstance(ip, IPv6Address):
+        return IPv6Network((ip, IPV6_SOURCE_PREFIX), strict=False)
+    return ip
+
+
+def _grant_minutes(minutes: Any) -> int:
+    try:
+        return clamp_minutes(minutes)
+    except ValueError:
+        return MIN_UNLOCK_MINUTES
 
 
 class UnlockManager:
@@ -139,8 +203,12 @@ class UnlockManager:
         self._retired = False
         self._unavailable = False
         self._grants: dict[IPAddress, datetime] = {}
-        self._ip_failures: dict[IPAddress, deque[datetime]] = {}
+        # Monotonic deadlines next to the wall-clock expiry: a grant ends at
+        # whichever comes first, so setting the clock back cannot extend it.
+        self._deadlines: dict[IPAddress, float] = {}
+        self._ip_failures: dict[Source, deque[datetime]] = {}
         self._global_failures: deque[datetime] = deque()
+        self._alerted = False
 
     @property
     def secret_id(self) -> str:
@@ -166,7 +234,7 @@ class UnlockManager:
         except HomeAssistantError as err:
             self._set_unavailable(f"unreadable ({type(err).__name__})")
             return
-        if raw is None:
+        if raw is _MISSING:
             return
         if not _valid_record(raw):
             self._set_unavailable("unexpected content")
@@ -176,7 +244,13 @@ class UnlockManager:
             self._last_counter = max(data["last_used_counter"], self._enrolled_counter)
 
     def _load_sync(self) -> Any:
-        return load_json(self._path, default=None)
+        """Return the parsed record, or _MISSING if there is no file.
+
+        A file containing JSON `null` is *not* missing: it is malformed.
+        """
+        if not os.path.isfile(self._path):  # noqa: PTH113
+            return _MISSING
+        return load_json(self._path, default=_MISSING)
 
     def _set_unavailable(self, reason: str) -> None:
         self._unavailable = True
@@ -193,8 +267,12 @@ class UnlockManager:
         expiry = self._grants.get(ip)
         if expiry is None:
             return False
-        if expiry <= dt_util.utcnow():
+        deadline = self._deadlines.get(ip)
+        if expiry <= dt_util.utcnow() or (
+            deadline is not None and time.monotonic() >= deadline
+        ):
             del self._grants[ip]
+            self._deadlines.pop(ip, None)
             return False
         return True
 
@@ -219,50 +297,88 @@ class UnlockManager:
             del self._ip_failures[oldest]
 
     def limited(self, ip: IPAddress | None) -> bool:
-        """Return True if the per-IP or the global limit is reached."""
-        self._purge(dt_util.utcnow())
-        if len(self._global_failures) >= LIMIT_GLOBAL:
+        """Return True if this client may not try a code right now.
+
+        - hard global limit reached: nobody may try (absolute guess cap);
+        - per-source limit reached: that source may not try;
+        - soft global limit reached: only sources without a failure in the
+          window may try (one attempt each), so wrong codes from a few
+          sources cannot lock a legitimate user out of the emergency unlock.
+        """
+        now = dt_util.utcnow()
+        self._purge(now)
+        total = len(self._global_failures)
+        if total >= LIMIT_GLOBAL_HARD:
             return True
         if ip is None:
-            return False
-        failures = self._ip_failures.get(ip)
-        return failures is not None and len(failures) >= LIMIT_PER_IP
+            return total >= LIMIT_GLOBAL
+        failures = self._ip_failures.get(limiter_source(ip))
+        count = len(failures) if failures is not None else 0
+        if count >= LIMIT_PER_IP:
+            return True
+        return total >= LIMIT_GLOBAL and count > 0
 
     def _record_ip(self, ip: IPAddress, now: datetime) -> None:
-        failures = self._ip_failures.pop(ip, None) or deque()
+        source = limiter_source(ip)
+        failures = self._ip_failures.pop(source, None) or deque()
         failures.append(now)
-        self._ip_failures[ip] = failures
+        self._ip_failures[source] = failures
         while len(self._ip_failures) > MAX_TRACKED_IPS:
             del self._ip_failures[next(iter(self._ip_failures))]
 
-    def record_id_failure(self, ip: IPAddress | None) -> None:
-        """Record a wrong-id failure (per IP only)."""
-        now = dt_util.utcnow()
-        self._purge(now)
-        if ip is not None:
-            self._record_ip(ip, now)
-
     def record_code_failure(self, ip: IPAddress | None) -> None:
-        """Record a wrong-code failure (per IP and global)."""
+        """Record a wrong-code failure (per source and global)."""
         now = dt_util.utcnow()
         self._purge(now)
         if ip is not None:
             self._record_ip(ip, now)
         self._global_failures.append(now)
+        if len(self._global_failures) < LIMIT_GLOBAL:
+            self._alerted = False
+        elif not self._alerted:
+            self._alerted = True
+            self._alert()
+
+    def _alert(self) -> None:
+        """Tell the owner the unlock URL is being guessed (no id or code shown)."""
+        _LOGGER.warning(
+            "HA Firewall: many wrong codes were entered on the emergency unlock "
+            "URL; it may have leaked"
+        )
+        persistent_notification.async_create(
+            self._hass,
+            "Many wrong codes were entered on your emergency unlock URL within an "
+            "hour. If that was not you, the URL may have leaked: use \"Reset "
+            "emergency unlock\" in the HA Firewall options.",
+            "HA Firewall: unlock URL under attack?",
+            NOTIFICATION_ID_ATTACK,
+        )
 
     # --- unlock -----------------------------------------------------------
 
     async def async_try_unlock(
-        self, ip: IPAddress, code: str
+        self,
+        ip: IPAddress,
+        code: str,
+        on_failure: Callable[[], Awaitable[Any]] | None = None,
     ) -> tuple[UnlockResult, datetime | None]:
-        """Verify, persist and grant. Survives cancellation of the caller."""
+        """Check the limiter, verify, account, persist and grant.
+
+        Runs as one manager-owned task under the lock (shielded), so the
+        limiter check and the failure accounting (including `on_failure`, the
+        native ban accounting) cannot be raced by concurrent requests or
+        skipped by cancelling the caller.
+        """
         task = self._hass.async_create_task(
-            self._async_try_unlock(ip, code), "ha_firewall unlock"
+            self._async_try_unlock(ip, code, on_failure), "ha_firewall unlock"
         )
         return await asyncio.shield(task)
 
     async def _async_try_unlock(
-        self, ip: IPAddress, code: str
+        self,
+        ip: IPAddress,
+        code: str,
+        on_failure: Callable[[], Awaitable[Any]] | None,
     ) -> tuple[UnlockResult, datetime | None]:
         hass = self._hass
         async with self._lock:
@@ -270,16 +386,19 @@ class UnlockManager:
                 return UnlockResult.RETIRED, None
             if self._unavailable or hass.is_stopping:
                 return UnlockResult.STORAGE_ERROR, None
+            if self.limited(ip):
+                return UnlockResult.LIMITED, None
             now = dt_util.utcnow()
             counter = verify_totp(self._secret, code, now.timestamp(), self._last_counter)
             if counter is None:
+                self.record_code_failure(ip)
+                if on_failure is not None:
+                    try:
+                        await on_failure()
+                    except Exception:  # noqa: BLE001 - accounting is best effort
+                        _LOGGER.exception("HA Firewall: failed-attempt accounting failed")
                 return UnlockResult.INVALID, None
-            envelope = {
-                "version": 1,
-                "minor_version": 1,
-                "key": RECORD_KEY,
-                "data": {"secret_id": self._secret_id, "last_used_counter": counter},
-            }
+            envelope = _record_envelope(self._secret_id, counter)
             try:
                 await _async_write_record(hass, self._path, envelope)
             except (HomeAssistantError, OSError) as err:
@@ -291,16 +410,29 @@ class UnlockManager:
             self._last_counter = counter
             if hass.is_stopping:
                 return UnlockResult.STORAGE_ERROR, None
-            expiry = dt_util.utcnow() + timedelta(minutes=self._minutes_getter())
+            duration = timedelta(minutes=_grant_minutes(self._minutes_getter()))
+            expiry = dt_util.utcnow() + duration
             self._purge_grants()
             self._grants[ip] = expiry
-            self._announce(ip, expiry)
+            self._deadlines[ip] = time.monotonic() + duration.total_seconds()
+            # The grant is committed: a failing notification must not turn it
+            # into an error response.
+            try:
+                self._announce(ip, expiry)
+            except Exception:  # noqa: BLE001
+                _LOGGER.exception("HA Firewall: could not announce an unlock")
             return UnlockResult.OK, expiry
 
     def _purge_grants(self) -> None:
         now = dt_util.utcnow()
-        for key in [k for k, v in self._grants.items() if v <= now]:
+        mono = time.monotonic()
+        for key in [
+            k
+            for k, v in self._grants.items()
+            if v <= now or mono >= self._deadlines.get(k, float("inf"))
+        ]:
             del self._grants[key]
+            self._deadlines.pop(key, None)
 
     def _announce(self, ip: IPAddress, expiry: datetime) -> None:
         hass = self._hass
@@ -323,38 +455,58 @@ class UnlockManager:
         async with self._lock:
             self._retired = True
             self._grants.clear()
+            self._deadlines.clear()
+
+
+def _native_forms(ip: IPAddress) -> tuple[IPAddress, ...]:
+    """Both spellings of an IPv4 address as HA's ban lookup may see them."""
+    if isinstance(ip, IPv4Address):
+        return ip, IPv6Address(f"::ffff:{ip}")
+    return (ip,)
 
 
 async def async_count_native_failure(hass: HomeAssistant, request: web.Request) -> bool:
     """Count a failed attempt in HA's ban accounting (no URL log, no rDNS).
 
-    Mirrors the accounting tail of HA's wrong-login handler. Returns True if
-    the IP was banned.
+    Mirrors the accounting tail of HA's wrong-login handler. IPv4-mapped IPv6
+    is normalised: attempts are counted under the IPv4 address and a ban
+    covers both the IPv4 and the `::ffff:` form, because HA's ban middleware
+    compares the raw remote and either form could otherwise evade the other.
+    Returns True if the IP was banned.
     """
-    try:
-        native_ip = ip_address(request.remote)  # type: ignore[arg-type]
-    except ValueError:
+    ip = parse_ip(request.remote)
+    if ip is None:
         return False
-    _LOGGER.warning("HA Firewall: failed unlock attempt from %s", native_ip)
+    _LOGGER.warning("HA Firewall: failed unlock attempt from %s", ip)
     app = request.app
     if KEY_BAN_MANAGER not in app or app[KEY_LOGIN_THRESHOLD] < 1:
         return False
-    app[KEY_FAILED_LOGIN_ATTEMPTS][native_ip] += 1
-    if is_hassio(hass) and str(native_ip) == get_supervisor_ip():
+    attempts = app[KEY_FAILED_LOGIN_ATTEMPTS]
+    attempts[ip] += 1
+    if is_hassio(hass) and str(ip) == get_supervisor_ip():
         return False
-    if app[KEY_FAILED_LOGIN_ATTEMPTS][native_ip] >= app[KEY_LOGIN_THRESHOLD]:
-        await app[KEY_BAN_MANAGER].async_add_ban(native_ip)
-        _LOGGER.warning(
-            "HA Firewall: %s banned after too many failed attempts", native_ip
-        )
+    if attempts[ip] >= app[KEY_LOGIN_THRESHOLD]:
+        for form in _native_forms(ip):
+            await app[KEY_BAN_MANAGER].async_add_ban(form)
+        _LOGGER.warning("HA Firewall: %s banned after too many failed attempts", ip)
         persistent_notification.async_create(
             hass,
-            f"Too many login attempts from {native_ip}",
+            f"Too many login attempts from {ip}",
             "Banning IP address",
             NOTIFICATION_ID_BAN,
         )
         return True
     return False
+
+
+def _reset_native_failures(request: web.Request, ip: IPAddress) -> None:
+    """Reset HA's failed-attempt counter after a success (both spellings)."""
+    app = request.app
+    if KEY_BAN_MANAGER not in app or app[KEY_LOGIN_THRESHOLD] < 1:
+        return
+    attempts = app[KEY_FAILED_LOGIN_ATTEMPTS]
+    for form in (*_native_forms(ip), ip_address(request.remote)):  # type: ignore[arg-type]
+        attempts.pop(form, None)
 
 
 _PAGE = (
@@ -388,6 +540,12 @@ def _not_found() -> web.Response:
     return web.Response(status=HTTPStatus.NOT_FOUND, text="Not found")
 
 
+def _too_many() -> web.Response:
+    return _page(
+        "<p>Too many attempts. Try again later.</p>", HTTPStatus.TOO_MANY_REQUESTS
+    )
+
+
 class UnlockView(HomeAssistantView):
     """Secret URL that unlocks the caller's IP after a valid TOTP code."""
 
@@ -406,8 +564,9 @@ class UnlockView(HomeAssistantView):
         if mgr is None or mgr.retired:
             return _not_found()
         if not mgr.id_matches(unlock_id):
-            mgr.record_id_failure(ip)
-            await async_count_native_failure(hass, request)
+            # Like any unknown URL: no accounting. Counting wrong ids would let
+            # anyone without the (256-bit) id fill the limiter or HA's ban
+            # counter for an address they can spoof (ban poisoning).
             return _not_found()
         return hass, mgr, ip
 
@@ -416,6 +575,9 @@ class UnlockView(HomeAssistantView):
         resolved = await self._resolve(request, unlock_id)
         if isinstance(resolved, web.Response):
             return resolved
+        _hass, mgr, ip = resolved
+        if mgr.limited(ip):
+            return _too_many()
         return _page(_FORM)
 
     async def post(self, request: web.Request, unlock_id: str) -> web.Response:
@@ -424,31 +586,27 @@ class UnlockView(HomeAssistantView):
         if isinstance(resolved, web.Response):
             return resolved
         hass, mgr, ip = resolved
-        if mgr.limited(ip):
-            return _page(
-                "<p>Too many attempts. Try again later.</p>",
-                HTTPStatus.TOO_MANY_REQUESTS,
-            )
+        if mgr.limited(ip):  # cheap early exit; re-checked under the lock
+            return _too_many()
         data = await request.post()
         code = data.get("code")
         if not isinstance(code, str):
             code = ""
-        result, expiry = await mgr.async_try_unlock(ip, code)
+
+        async def _count_native() -> None:
+            await async_count_native_failure(hass, request)
+
+        result, expiry = await mgr.async_try_unlock(ip, code, _count_native)
         match result:
             case UnlockResult.OK:
-                process_success_login(request)
+                _reset_native_failures(request, ip)
                 assert expiry is not None
                 until = escape(dt_util.as_local(expiry).strftime("%H:%M"))
                 return _page(f"<p>Unlocked until {until}.</p>")
             case UnlockResult.INVALID:
-                mgr.record_code_failure(ip)
-                await async_count_native_failure(hass, request)
                 return _page("<p>Invalid code.</p>", HTTPStatus.FORBIDDEN)
             case UnlockResult.LIMITED:
-                return _page(
-                    "<p>Too many attempts. Try again later.</p>",
-                    HTTPStatus.TOO_MANY_REQUESTS,
-                )
+                return _too_many()
             case UnlockResult.RETIRED:
                 return _not_found()
             case _:

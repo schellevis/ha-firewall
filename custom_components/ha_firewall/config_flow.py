@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from io import BytesIO
+import logging
 import secrets
 import time
 from typing import Any
@@ -15,6 +16,7 @@ from homeassistant.config_entries import (
     OptionsFlow,
 )
 from homeassistant.core import callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.generated.countries import COUNTRIES
 from homeassistant.helpers.http import current_request
 from homeassistant.helpers.network import NoURLAvailableError, get_url
@@ -33,6 +35,7 @@ import pyotp
 
 from .const import (
     CONF_ALLOWED_COUNTRIES,
+    CONF_ENROLLED_COUNTER,
     CONF_TOTP_SECRET,
     CONF_TRUSTED_NETWORKS,
     CONF_UNLOCK_ID,
@@ -45,12 +48,19 @@ from .const import (
     MIN_UNLOCK_MINUTES,
     UNLOCK_PATH_PREFIX,
 )
-from .rules import check, parse_networks
+from .hook import forwarded_for
+from .rules import check, clamp_minutes, parse_networks
 from .runtime import FirewallRuntime
-from .unlock import UNLOCK_MANAGER_KEY, verify_totp
+from .unlock import (
+    UNLOCK_MANAGER_KEY,
+    UnlockManager,
+    async_write_fresh_record,
+    verify_totp,
+)
+
+_LOGGER = logging.getLogger(__name__)
 
 CONF_CODE = "code"
-CONF_ENROLLED_COUNTER = "enrolled_counter"
 
 # Language-neutral markers for the connection check (placeholder values are
 # not translated; the surrounding text is).
@@ -111,12 +121,17 @@ def _validate_settings(
         parse_networks(networks)
     except ValueError:
         errors["base"] = "invalid_network"
+    try:
+        # The selector limits the UI; clamp for API writes as well.
+        minutes = clamp_minutes(
+            user_input.get(CONF_UNLOCK_MINUTES, DEFAULT_UNLOCK_MINUTES)
+        )
+    except ValueError:
+        minutes = DEFAULT_UNLOCK_MINUTES
     cleaned = {
         CONF_ALLOWED_COUNTRIES: countries,
         CONF_TRUSTED_NETWORKS: networks,
-        CONF_UNLOCK_MINUTES: int(
-            user_input.get(CONF_UNLOCK_MINUTES, DEFAULT_UNLOCK_MINUTES)
-        ),
+        CONF_UNLOCK_MINUTES: minutes,
     }
     return cleaned, errors
 
@@ -280,6 +295,7 @@ class FirewallOptionsFlow(_TotpStepMixin, OptionsFlow):
         rt: FirewallRuntime | None = self.hass.data.get(DOMAIN)
         request = current_request.get()
         remote = request.remote if request is not None else None
+        chain = forwarded_for(request) if request is not None else []
         if rt is None:
             return dict.fromkeys(_CHECK_KEYS, _NONE)
         mgr = self.hass.data.get(UNLOCK_MANAGER_KEY)
@@ -294,6 +310,7 @@ class FirewallOptionsFlow(_TotpStepMixin, OptionsFlow):
             country_filter=rt.country_filter,
             lookup_country=geoip.lookup if loaded else None,
             allowed_countries=s.allowed_countries,
+            forwarded_for=chain,
         )
 
         def mark(value: bool) -> str:
@@ -331,11 +348,30 @@ class FirewallOptionsFlow(_TotpStepMixin, OptionsFlow):
     async def async_step_reset_unlock(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Rotate the unlock id and secret, then reload the entry."""
+        """Rotate the unlock id and secret, then reload the entry.
+
+        The running unlock manager is retired (old URL stops working, all
+        grants are revoked) *before* the reset is acknowledged; the reload only
+        installs the manager for the new secret.
+        """
         errors: dict[str, str] = {}
         if user_input is not None:
             counter = self._verify_code(user_input[CONF_CODE])
             if counter is not None:
+                assert self._totp_secret is not None
+                old: UnlockManager | None = self.hass.data.get(UNLOCK_MANAGER_KEY)
+                if old is not None:
+                    await old.async_retire()
+                try:
+                    # New record generation; also recovers a corrupt record.
+                    await async_write_fresh_record(
+                        self.hass, self._totp_secret, counter
+                    )
+                except (HomeAssistantError, OSError) as err:
+                    _LOGGER.warning(
+                        "HA Firewall: could not write a fresh unlock record (%s)",
+                        type(err).__name__,
+                    )
                 entry = self.config_entry
                 self.hass.config_entries.async_update_entry(
                     entry,

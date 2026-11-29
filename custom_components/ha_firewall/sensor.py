@@ -15,6 +15,7 @@ from homeassistant.helpers.restore_state import ExtraStoredData
 from homeassistant.util import dt as dt_util
 
 from . import FirewallConfigEntry, device_info
+from .rules import sanitize
 from .runtime import FirewallRuntime
 
 _LOGGER = logging.getLogger(__name__)
@@ -141,10 +142,11 @@ class BlockedTodaySensor(RestoreSensor):
         stats.day = today
         stats.count += count
         if stats.last_ip is None:
-            stats.last_ip = values.get("last_ip")
-            stats.last_country = values.get("last_country")
-            stats.last_rule = values.get("last_rule")
-            stats.last_path = values.get("last_path")
+            # Restored values may predate sanitizing: sanitize them again.
+            stats.last_ip = sanitize(values.get("last_ip"), 64)
+            stats.last_country = sanitize(values.get("last_country"), 8)
+            stats.last_rule = sanitize(values.get("last_rule"), 16)
+            stats.last_path = sanitize(values.get("last_path"))
             blocked_at = values.get("last_blocked_at")
             stats.last_blocked_at = (
                 dt_util.parse_datetime(blocked_at) if isinstance(blocked_at, str) else None
