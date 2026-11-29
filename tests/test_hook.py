@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from ipaddress import ip_address, ip_network
 import logging
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from aiohttp import web, web_app
@@ -17,11 +18,13 @@ from pytest_homeassistant_custom_component.common import async_capture_events
 import pytest
 
 from custom_components.ha_firewall.const import (
+    BLOCK_EMIT_LIMIT,
+    BLOCK_EMIT_WINDOW,
     DOMAIN,
     EVENT_BLOCKED,
     HOOK_INSTALLED_KEY,
 )
-from custom_components.ha_firewall.hook import install_hook
+from custom_components.ha_firewall.hook import hook_order_ok, install_hook
 from custom_components.ha_firewall.runtime import (
     BlockStats,
     FirewallRuntime,
@@ -417,7 +420,131 @@ def test_blockstats_record_and_cap() -> None:
     ) is True
 
     stats = BlockStats()
-    for i in range(10_001):
-        stats.record(f"10.{i // 65536}.{(i // 256) % 256}.{i % 256}", None, "login", "/", now)
+    with patch("custom_components.ha_firewall.runtime.BLOCK_EMIT_LIMIT", 100_000):
+        for i in range(10_001):
+            stats.record(
+                f"10.{i // 65536}.{(i // 256) % 256}.{i % 256}", None, "login", "/", now
+            )
     assert len(stats.last_logged) == 10_000
     assert ("10.0.0.0", "login") not in stats.last_logged
+
+
+# --- trust model: forwarded chain and middleware order -----------------------
+
+
+async def test_private_hop_after_public_blocked(env, hass: HomeAssistant) -> None:
+    """XFF `<public>, <private>` is not local: both rules apply (review #1)."""
+    for chain in ("8.8.8.8, 10.0.0.1", "203.0.113.7, 192.168.1.10", "8.8.8.8, ::ffff:10.0.0.1"):
+        resp = await env.get("/api/hafw_test", headers=_xff(chain))
+        assert resp.status == 403, chain
+        assert await resp.json() == COUNTRY_MSG
+        resp = await env.post("/auth/login_flow", json={}, headers=_xff(chain))
+        assert resp.status == 403, chain
+        assert await resp.json() == LOGIN_MSG
+
+
+async def test_local_chain_still_local(env) -> None:
+    """A chain of only local addresses (LAN client via a local proxy) stays local."""
+    resp = await env.get("/api/hafw_test", headers=_xff("192.168.1.10, 10.0.0.2"))
+    assert resp.status == 200
+
+
+def test_hook_order_ok_after_install(env, hass: HomeAssistant) -> None:
+    """In both install timings the firewall runs inside forwarded and ban."""
+    assert hook_order_ok(hass) is True
+
+
+async def test_wrong_order_detected_and_fails_closed(
+    hass: HomeAssistant, hass_client_no_auth
+) -> None:
+    """Firewall outside HA's forwarded middleware: reported, and spoofing fails closed."""
+    await _setup_http(hass)
+    hass.data[DOMAIN] = _runtime()
+    client = await hass_client_no_auth()
+    assert install_hook(hass) is True
+    app = hass.http.app
+    ours, *rest = app._middlewares_handlers
+    app._middlewares_handlers = (*rest, ours)  # outermost: before forwarded
+    web_app._cached_build_middleware.cache_clear()
+    assert hook_order_ok(hass) is False
+
+    # request.remote is now the proxy (127.0.0.1); the chain names the client.
+    resp = await client.get("/api/hafw_test", headers=_xff(FOREIGN))
+    assert resp.status == 403
+    resp = await client.get("/api/hafw_test", headers=_xff("192.168.1.10"))
+    assert resp.status == 200
+
+
+def test_hook_order_without_forwarded_middleware(hass: HomeAssistant) -> None:
+    """An unexpected chain (no forwarded middleware) is reported as not ok."""
+    app = web.Application()
+
+    @web.middleware
+    async def firewall_middleware(request, handler):
+        return await handler(request)
+
+    app.middlewares.append(firewall_middleware)
+    with patch.object(hass, "http", SimpleNamespace(app=app), create=True):
+        assert hook_order_ok(hass) is False
+
+
+# --- log/event hygiene -------------------------------------------------------
+
+
+async def test_blocked_path_sanitized(
+    env, hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Control characters are escaped and the path is bounded (review #7).
+
+    HA's security filter already rejects CR/LF/TAB in the path (400); other
+    controls such as ESC, VT or U+2028 do reach the firewall.
+    """
+    caplog.set_level(logging.WARNING)
+    events = async_capture_events(hass, EVENT_BLOCKED)
+    resp = await env.get("/api/x%0d%0aFAKE", headers=_xff(FOREIGN))
+    assert resp.status == 400  # HA's security filter, before the firewall
+    resp = await env.get(
+        "/api/x%1b[31m%0bFAKE%E2%80%A8LINE" + "a" * 1000, headers=_xff(FOREIGN)
+    )
+    assert resp.status == 403
+    await hass.async_block_till_done()
+    assert len(events) == 1
+    path = events[0].data["path"]
+    for ch in ("\x1b", "\x0b", "\u2028"):
+        assert ch not in path
+    assert path.startswith("/api/x\\x1b[31m\\x0bFAKE\\u2028LINE")
+    assert len(path) <= 203
+    assert path.endswith("...")
+    assert hass.data[DOMAIN].stats.last_path == path
+    blocked = [r for r in caplog.records if "Blocked country request" in r.message]
+    assert len(blocked) == 1
+    assert "\x1b" not in blocked[0].getMessage()
+    assert "\u2028" not in blocked[0].getMessage()
+
+
+async def test_global_emission_limit(
+    env, hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Rotating source addresses cannot produce unbounded events/logs (review #6)."""
+    caplog.set_level(logging.WARNING)
+    events = async_capture_events(hass, EVENT_BLOCKED)
+    total = BLOCK_EMIT_LIMIT + 20
+    for i in range(total):
+        resp = await env.get("/api/hafw_test", headers=_xff(f"203.0.113.{i + 10}"))
+        assert resp.status == 403
+    await hass.async_block_till_done()
+    stats = hass.data[DOMAIN].stats
+    assert stats.count == total
+    assert len(events) == BLOCK_EMIT_LIMIT
+    assert sum("Blocked country request" in r.message for r in caplog.records) == (
+        BLOCK_EMIT_LIMIT
+    )
+
+    # Next window: a suppressed source is logged again, with a summary line.
+    later = dt_util.utcnow() + BLOCK_EMIT_WINDOW
+    with patch("custom_components.ha_firewall.hook.dt_util.utcnow", return_value=later):
+        resp = await env.get("/api/hafw_test", headers=_xff(f"203.0.113.{total + 9}"))
+    assert resp.status == 403
+    await hass.async_block_till_done()
+    assert len(events) == BLOCK_EMIT_LIMIT + 1
+    assert any("20 further blocked requests" in r.message for r in caplog.records)

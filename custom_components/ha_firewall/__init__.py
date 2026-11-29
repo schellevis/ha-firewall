@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 import logging
 from pathlib import Path
+import time
 from typing import Any
 
 from homeassistant.components.http.ban import KEY_BAN_MANAGER, KEY_LOGIN_THRESHOLD
@@ -20,6 +21,7 @@ from homeassistant.util import dt as dt_util
 
 from .const import (
     CONF_ALLOWED_COUNTRIES,
+    CONF_ENROLLED_COUNTER,
     CONF_TOTP_SECRET,
     CONF_TRUSTED_NETWORKS,
     CONF_UNLOCK_ID,
@@ -34,11 +36,12 @@ from .const import (
     ISSUE_THRESHOLD,
 )
 from .geoip import GeoIPDatabase
-from .hook import install_hook
-from .rules import parse_networks
+from .hook import hook_order_ok, install_hook
+from .rules import IPNetwork, clamp_minutes, parse_networks
 from .runtime import FirewallRuntime, FirewallSettings
 from .unlock import (
     RECORD_FILE,
+    TOTP_STEP,
     UNLOCK_MANAGER_KEY,
     UnlockManager,
     UnlockView,
@@ -65,16 +68,67 @@ class FirewallEntryData:
 type FirewallConfigEntry = ConfigEntry[FirewallEntryData]
 
 
+def _str_list(value: Any, name: str) -> list[str]:
+    if not isinstance(value, (list, tuple)):
+        raise ValueError(f"{name} must be a list")  # noqa: TRY004
+    return [str(item) for item in value]
+
+
 def build_settings(options: Mapping[str, Any]) -> FirewallSettings:
     """Build immutable settings from entry options (raises ValueError)."""
-    countries = options.get(CONF_ALLOWED_COUNTRIES, DEFAULT_ALLOWED_COUNTRIES)
-    networks = options.get(CONF_TRUSTED_NETWORKS, DEFAULT_TRUSTED_NETWORKS)
-    minutes = options.get(CONF_UNLOCK_MINUTES, DEFAULT_UNLOCK_MINUTES)
-    return FirewallSettings(
-        allowed_countries=frozenset(str(c).upper() for c in countries),
-        trusted=tuple(parse_networks(networks)),
-        unlock_minutes=int(minutes),
+    countries = _str_list(
+        options.get(CONF_ALLOWED_COUNTRIES, DEFAULT_ALLOWED_COUNTRIES),
+        CONF_ALLOWED_COUNTRIES,
     )
+    networks = _str_list(
+        options.get(CONF_TRUSTED_NETWORKS, DEFAULT_TRUSTED_NETWORKS),
+        CONF_TRUSTED_NETWORKS,
+    )
+    return FirewallSettings(
+        allowed_countries=frozenset(c.upper() for c in countries),
+        trusted=tuple(parse_networks(networks)),
+        unlock_minutes=clamp_minutes(
+            options.get(CONF_UNLOCK_MINUTES, DEFAULT_UNLOCK_MINUTES)
+        ),
+    )
+
+
+def build_safe_settings(options: Mapping[str, Any]) -> FirewallSettings:
+    """Best-effort settings from invalid options, erring on the strict side.
+
+    Used at setup so invalid stored options never leave Home Assistant without
+    a firewall: unusable trusted networks are dropped (they would only have
+    allowed more), an unusable country list falls back to the default and an
+    unusable duration to the default duration.
+    """
+    try:
+        countries = frozenset(
+            c.upper()
+            for c in _str_list(
+                options.get(CONF_ALLOWED_COUNTRIES, DEFAULT_ALLOWED_COUNTRIES),
+                CONF_ALLOWED_COUNTRIES,
+            )
+        )
+    except ValueError:
+        countries = frozenset(DEFAULT_ALLOWED_COUNTRIES)
+    trusted: list[IPNetwork] = []
+    try:
+        networks = _str_list(
+            options.get(CONF_TRUSTED_NETWORKS, DEFAULT_TRUSTED_NETWORKS),
+            CONF_TRUSTED_NETWORKS,
+        )
+    except ValueError:
+        networks = []
+    for network in networks:
+        try:
+            trusted.extend(parse_networks([network]))
+        except ValueError:
+            continue
+    try:
+        minutes = clamp_minutes(options.get(CONF_UNLOCK_MINUTES, DEFAULT_UNLOCK_MINUTES))
+    except ValueError:
+        minutes = DEFAULT_UNLOCK_MINUTES
+    return FirewallSettings(countries, tuple(trusted), minutes)
 
 
 def device_info(entry: ConfigEntry) -> DeviceInfo:
@@ -124,11 +178,15 @@ async def _async_get_manager(
             return None
         return rt.geoip.lookup(ip)
 
+    enrolled = entry.data.get(CONF_ENROLLED_COUNTER)
+    if not isinstance(enrolled, int) or isinstance(enrolled, bool):
+        # Unknown enrollment step: only accept codes newer than now.
+        enrolled = int(time.time() // TOTP_STEP)
     manager = UnlockManager(
         hass,
         unlock_id=entry.data[CONF_UNLOCK_ID],
         totp_secret=entry.data[CONF_TOTP_SECRET],
-        enrolled_counter=entry.data["enrolled_counter"],
+        enrolled_counter=enrolled,
         minutes_getter=minutes,
         country_getter=country,
     )
@@ -137,18 +195,41 @@ async def _async_get_manager(
     return manager
 
 
+async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Migrate an old config entry (only version 1 exists so far)."""
+    if entry.version > 1:
+        # Downgrade from a newer version of the integration: refuse.
+        _LOGGER.error(
+            "HA Firewall: config entry version %s is newer than this integration",
+            entry.version,
+        )
+        return False
+    return True
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: FirewallConfigEntry) -> bool:
     """Set up HA Firewall from a config entry."""
     previous: FirewallRuntime | None = hass.data.get(DOMAIN)
-    runtime = FirewallRuntime(
-        entry_id=entry.entry_id, settings=build_settings(entry.options)
-    )
+    try:
+        settings = build_settings(entry.options)
+    except ValueError as err:
+        # Never leave HA unprotected because of bad stored options.
+        _LOGGER.error(
+            "HA Firewall: invalid options (%s); enforcing with safe fallbacks", err
+        )
+        settings = build_safe_settings(entry.options)
+    runtime = FirewallRuntime(entry_id=entry.entry_id, settings=settings)
     if previous is not None:
         runtime.login_lock = previous.login_lock
         runtime.country_filter = previous.country_filter
 
-    geoip = GeoIPDatabase(hass, Path(hass.config.path(GEOIP_DIR)))
-    await geoip.async_load()
+    if previous is not None and previous.geoip is not None and previous.geoip.loaded:
+        # Keep the working in-memory reader across a reload; it is only
+        # replaced by a downloaded database that passed validation.
+        geoip = previous.geoip
+    else:
+        geoip = GeoIPDatabase(hass, Path(hass.config.path(GEOIP_DIR)))
+        await geoip.async_load()
     runtime.geoip = geoip
     entry.async_create_background_task(
         hass, geoip.async_update(), "ha_firewall geoip update"
@@ -164,7 +245,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: FirewallConfigEntry) -> 
 
     # Single assignment: enforcement continues with the old runtime until here.
     hass.data[DOMAIN] = runtime
-    if previous is not None and previous.geoip is not None:
+    if previous is not None and previous.geoip is not None and previous.geoip is not geoip:
         previous.geoip.close()
     entry.runtime_data = FirewallEntryData(runtime, restore_stats)
 
@@ -172,7 +253,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: FirewallConfigEntry) -> 
         hass.http.register_view(UnlockView)
         hass.data[VIEW_REGISTERED_KEY] = True
 
-    _set_issue(hass, ISSUE_HOOK, not install_hook(hass), ir.IssueSeverity.ERROR)
+    # Without the hook nothing is enforced: the switches become unavailable.
+    # A wrong order is reported too (forwarded requests then fail closed).
+    runtime.hook_installed = install_hook(hass)
+    hook_ok = runtime.hook_installed and hook_order_ok(hass)
+    _set_issue(hass, ISSUE_HOOK, not hook_ok, ir.IssueSeverity.ERROR)
 
     app = hass.http.app
     threshold_disabled = KEY_BAN_MANAGER not in app or app.get(KEY_LOGIN_THRESHOLD, 0) < 1
@@ -213,8 +298,10 @@ async def _async_options_updated(hass: HomeAssistant, entry: ConfigEntry) -> Non
         return
     try:
         settings = build_settings(entry.options)
-    except ValueError:
-        _LOGGER.error("HA Firewall: invalid options, keeping the previous settings")
+    except ValueError as err:
+        _LOGGER.error(
+            "HA Firewall: invalid options (%s), keeping the previous settings", err
+        )
         return
     rt.settings = settings
 

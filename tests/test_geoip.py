@@ -213,3 +213,16 @@ async def test_lru_bounded(db, gdir):
         for i in range(10):
             db.lookup(ip_address(f"10.0.0.{i}"))
     assert len(db._cache) == 3
+
+
+async def test_update_fallback_month_installed_no_redownload(
+    db, gdir, aioclient_mock, freezer
+):
+    """Current month not published and the previous month installed: no download."""
+    freezer.move_to("2026-11-29 12:00:00")
+    old = await loaded_old(db, gdir, "2026-10")
+    aioclient_mock.get(URL_NOV, status=404)
+    aioclient_mock.get(URL_OCT, status=500)  # would fail the test if fetched
+    assert await db.async_update() is False
+    assert aioclient_mock.call_count == 1
+    assert_old_intact(db, gdir, old)

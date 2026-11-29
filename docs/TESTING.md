@@ -8,17 +8,17 @@ uv pip install --python .venv/bin/python -r requirements_test.txt
 PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest -p no:cacheprovider -q
 ```
 
-170 tests (pytest-homeassistant-custom-component 0.13.375 → Home Assistant
+240 tests (pytest-homeassistant-custom-component 0.13.375 → Home Assistant
 2026.10.4, aiohttp 3.14.5). Tests never touch the network.
 
 | File | Covers |
 |---|---|
-| `tests/test_rules.py` | decision order, IP parsing, login/unlock path classification, dry-run `check` |
-| `tests/test_hook.py` | middleware install (both timings), effective order vs. HA's forwarded/ban middleware, cache-clear regression on a warmed route, block responses, throttled events |
-| `tests/test_unlock.py` | TOTP verification and replay, limiters, view responses/headers, confirmed write and failure paths, native ban accounting (incl. Supervisor IP, IPv4-mapped IPv6), log hygiene, cancellation, retirement |
-| `tests/test_geoip.py` | load/download/fallback month, rejection cases (corrupt, wrong type, missing sentinel, size limits, truncated gzip), cache swap, meta retry |
-| `tests/test_config_flow.py` | user/TOTP flow, options (in place), reset of the unlock secret, connection check (incl. over the real REST flow with `X-Forwarded-For`) |
-| `tests/test_init.py` | setup/unload/reload/disable/remove lifecycle, switches, sensor restore/flush, Repairs issues, end-to-end inside the HA test harness |
+| `tests/test_rules.py` | decision order, IP parsing, login/unlock path classification, dry-run `check`, forwarded-chain rule (`resolve_client`), `sanitize` |
+| `tests/test_hook.py` | middleware install (both timings), effective order vs. HA's forwarded/ban middleware, order self-check (incl. a deliberately wrong order failing closed), private hop after a public address, cache-clear regression on a warmed route, block responses, throttled events, global emission budget, path sanitizing |
+| `tests/test_unlock.py` | TOTP verification and replay, limiters (per source incl. IPv6 /64, soft/hard global, alert), concurrent-burst TOCTOU regression, view responses/headers (GET rate limit, wrong id not counted / no ban poisoning), confirmed write and failure paths, record validation, native ban accounting (incl. Supervisor IP, both IPv4 spellings), log hygiene, cancellation, retirement, clamped durations, monotonic expiry, notification failure |
+| `tests/test_geoip.py` | load/download/fallback month (no re-download of an installed fallback month), rejection cases (corrupt, wrong type, missing sentinel, size limits, truncated gzip), cache swap, meta retry |
+| `tests/test_config_flow.py` | user/TOTP flow, options (in place, clamped minutes), reset of the unlock secret, connection check (incl. over the real REST flow with `X-Forwarded-For`, and a spoofed private hop) |
+| `tests/test_init.py` | setup/unload/reload/disable/remove lifecycle (GeoIP reader kept on reload, fail-safe setup on invalid options, migration), switches (admin-only, unavailable without hook), sensor restore/flush, Repairs issues (hook install and order), reset revoking before acknowledging and recovering a corrupt record, end-to-end inside the HA test harness |
 
 ### Test-harness pitfalls (learned while building)
 
@@ -36,6 +36,15 @@ PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest -p no:cacheprovider -q
   `freezer.move_to` or patch `dt_util.utcnow`.
 - `hass.async_block_till_done()` waits for the manager-owned unlock task; with a
   paused write, release it first.
+- Concurrency regressions must force the interleaving: an HTTP burst through the
+  test client is often processed request by request. `test_concurrent_burst_respects_limit`
+  holds the manager lock, spins `asyncio.sleep(0)` until all requests wait on it,
+  then releases (it fails against the pre-fix code with 50 × 403).
+- HA's `security_filter` middleware rejects CR/LF/TAB in the path with 400 before
+  the firewall runs; test log sanitizing with other controls (ESC, VT, U+2028).
+- A switch service call with `Context(user_id=...)` of a `MockUser` in
+  `GROUP_ID_USER` passes HA's entity permission check and reaches the switch's own
+  admin check; a read-only user is already rejected by HA.
 - MMDB fixtures: `mmdb_writer.MMDBWriter(ip_version=4, database_type=...)` +
   `insert_network(netaddr.IPSet([cidr]), {"country": {"iso_code": ...}})`.
 

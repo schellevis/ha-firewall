@@ -19,6 +19,8 @@ from homeassistant.util.network import is_local
 from .const import (
     LOGIN_PATH_PREFIXES,
     LOGIN_PATHS_EXACT,
+    MAX_UNLOCK_MINUTES,
+    MIN_UNLOCK_MINUTES,
     UNLOCK_PATH_PREFIX,
 )
 
@@ -55,6 +57,76 @@ def parse_ip(remote: str | None) -> IPAddress | None:
     return ip
 
 
+def _is_trusted(ip: IPAddress, trusted: Sequence[IPNetwork]) -> bool:
+    """Return True if ip is local (HA's definition) or in a trusted network."""
+    return is_local(ip) or any(ip in n for n in trusted)
+
+
+def resolve_client(
+    remote: str | None,
+    forwarded_for: Sequence[str],
+    trusted: Sequence[IPNetwork],
+) -> IPAddress | None:
+    """Return the client address used for policy, or None if unidentified.
+
+    `remote` is the address HA resolved (after its forwarded middleware);
+    `forwarded_for` are the raw X-Forwarded-For entries of the request. A
+    local/trusted `remote` is only believed if every entry of the forwarded
+    chain is local/trusted too: a chain that also names an outside address
+    means the local address is an intermediate hop (or a spoofed claim), not
+    the client. Such a request is treated as unidentified (never local,
+    never unlocked, unknown country). This also fails closed if the hook were
+    ever to run before HA's forwarded middleware (`remote` = proxy address).
+    """
+    ip = parse_ip(remote)
+    if ip is None or not forwarded_for or not _is_trusted(ip, trusted):
+        return ip
+    for entry in forwarded_for:
+        hop = parse_ip(entry.strip())
+        if hop is None or not _is_trusted(hop, trusted):
+            return None
+    return ip
+
+
+_MAX_SANITIZED = 200
+
+
+def sanitize(value: object, max_len: int = _MAX_SANITIZED) -> str | None:
+    """Escape non-printable characters and bound the length (for logs/events).
+
+    Control, format and line/paragraph separator characters are written as
+    Python escapes (`\\r`, `\\x1b`, `\\u2028`), backslashes are doubled, and
+    the result is cut to max_len characters (marked with a trailing `...`).
+    """
+    if value is None:
+        return None
+    text = str(value)
+    out: list[str] = []
+    length = 0
+    for ch in text:
+        if ch == "\\":
+            piece = "\\\\"
+        elif ch.isprintable():
+            piece = ch
+        else:
+            piece = ch.encode("unicode_escape").decode("ascii")
+        if length + len(piece) > max_len:
+            out.append("...")
+            break
+        out.append(piece)
+        length += len(piece)
+    return "".join(out)
+
+
+def clamp_minutes(value: object) -> int:
+    """Return whole unlock minutes within the allowed range (raises ValueError)."""
+    try:
+        minutes = int(value)  # type: ignore[call-overload]
+    except (TypeError, ValueError) as err:
+        raise ValueError(f"invalid unlock minutes {value!r}") from err
+    return max(MIN_UNLOCK_MINUTES, min(MAX_UNLOCK_MINUTES, minutes))
+
+
 def parse_networks(values: Iterable[str]) -> list[IPNetwork]:
     """Parse networks; raises ValueError on the first invalid value."""
     return [ip_network(value, strict=False) for value in values]
@@ -80,10 +152,11 @@ def decide(
     country_filter: bool,
     lookup_country: Callable[[IPAddress], str | None] | None,
     allowed_countries: frozenset[str],
+    forwarded_for: Sequence[str] = (),
 ) -> Decision:
     """Decide whether a request is allowed (rows 2-7 of the decision order)."""
-    ip = parse_ip(remote)
-    if ip is not None and (is_local(ip) or any(ip in n for n in trusted)):
+    ip = resolve_client(remote, forwarded_for, trusted)
+    if ip is not None and _is_trusted(ip, trusted):
         return Decision(True)
     if is_unlock_path(path):
         return Decision(True)
@@ -127,9 +200,10 @@ def check(
     country_filter: bool,
     lookup_country: Callable[[IPAddress], str | None] | None,
     allowed_countries: frozenset[str],
+    forwarded_for: Sequence[str] = (),
 ) -> Check:
     """Evaluate a client with the real `decide` for a login and an ordinary path."""
-    ip = parse_ip(remote)
+    ip = resolve_client(remote, forwarded_for, trusted)
     country = None
     if ip is not None and lookup_country is not None:
         country = lookup_country(ip)
@@ -145,6 +219,7 @@ def check(
             country_filter=country_filter,
             lookup_country=lookup_country,
             allowed_countries=allowed_countries,
+            forwarded_for=forwarded_for,
         )
 
     return Check(

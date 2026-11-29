@@ -30,6 +30,7 @@ from custom_components.ha_firewall.const import (
     DOMAIN,
     EVENT_UNLOCKED,
     LIMIT_GLOBAL,
+    LIMIT_GLOBAL_HARD,
     LIMIT_PER_IP,
 )
 from custom_components.ha_firewall.hook import install_hook
@@ -119,45 +120,78 @@ def _manager(hass: HomeAssistant, secret: str = SECRET, enrolled: int = 0, **kw)
 
 
 async def test_limiter_per_ip(hass: HomeAssistant) -> None:
-    """5 failures (id or code) limit one IP only."""
+    """5 code failures limit one IP only."""
     mgr = _manager(hass)
     ip = ip_address("198.51.100.1")
-    for i in range(LIMIT_PER_IP):
+    for _ in range(LIMIT_PER_IP):
         assert not mgr.limited(ip)
-        (mgr.record_id_failure if i % 2 else mgr.record_code_failure)(ip)
+        mgr.record_code_failure(ip)
     assert mgr.limited(ip)
     assert not mgr.limited(ip_address("198.51.100.2"))
     assert not mgr.limited(None)
 
 
-async def test_limiter_global_from_code_failures(hass: HomeAssistant) -> None:
-    """20 code failures over several IPs limit everyone."""
+async def test_limiter_ipv6_per_64(hass: HomeAssistant) -> None:
+    """IPv6 sources are bucketed per /64: rotating the interface id does not help."""
+    mgr = _manager(hass)
+    for n in range(LIMIT_PER_IP):
+        mgr.record_code_failure(ip_address(f"2001:db8:1:2::{n + 1:x}"))
+    assert mgr.limited(ip_address("2001:db8:1:2::ffff"))
+    assert not mgr.limited(ip_address("2001:db8:1:3::1"))
+
+
+async def test_limiter_soft_global_spares_fresh_sources(hass: HomeAssistant) -> None:
+    """After the soft global limit only sources without failures may still try.
+
+    Wrong codes from a few sources must not lock a legitimate user (a fresh
+    source with a valid code) out of the emergency unlock.
+    """
     mgr = _manager(hass)
     for n in range(LIMIT_GLOBAL):
         mgr.record_code_failure(ip_address(f"198.51.100.{n % 4 + 1}"))
-    assert mgr.limited(ip_address("192.0.2.99"))
-    assert mgr.limited(None)
-
-
-async def test_id_failures_do_not_trigger_global(hass: HomeAssistant) -> None:
-    """Wrong-id floods never consume the global budget."""
-    mgr = _manager(hass)
-    for n in range(100):
-        mgr.record_id_failure(_ip(n))
+    assert mgr.limited(ip_address("198.51.100.1"))  # dirty source
     fresh = ip_address("192.0.2.99")
     assert not mgr.limited(fresh)
-    result, expiry = await mgr.async_try_unlock(fresh, _code(SECRET, NOW))
-    # NOW is far in the past relative to the test clock: code invalid, but the
-    # attempt itself is not blocked by the limiter.
-    assert result is UnlockResult.INVALID
-    assert expiry is None
+    assert mgr.limited(None)
+    now = time.time()
+    result, _ = await mgr.async_try_unlock(fresh, _code(SECRET, now))
+    assert result is UnlockResult.OK
+    # A fresh source that fails becomes dirty: exactly one attempt each.
+    other = ip_address("192.0.2.100")
+    assert (await mgr.async_try_unlock(other, "000000"))[0] is UnlockResult.INVALID
+    assert mgr.limited(other)
+
+
+async def test_limiter_hard_global(hass: HomeAssistant) -> None:
+    """The hard global limit caps the total number of guesses for everyone."""
+    mgr = _manager(hass)
+    for n in range(LIMIT_GLOBAL_HARD):
+        mgr.record_code_failure(_ip(n))
+    fresh = ip_address("192.0.2.99")
+    assert mgr.limited(fresh)
+    result, _ = await mgr.async_try_unlock(fresh, _code(SECRET, time.time()))
+    assert result is UnlockResult.LIMITED
+    assert not mgr.is_unlocked(fresh)
+
+
+async def test_soft_limit_alerts_once(hass: HomeAssistant) -> None:
+    """Reaching the soft limit creates one notification (no id, no code)."""
+    mgr = _manager(hass)
+    with patch(
+        "custom_components.ha_firewall.unlock.persistent_notification.async_create"
+    ) as create:
+        for n in range(LIMIT_GLOBAL + 5):
+            mgr.record_code_failure(_ip(n))
+    create.assert_called_once()
+    assert UID not in create.call_args.args[1]
+    assert create.call_args.args[3] == "ha_firewall_unlock_attack"
 
 
 async def test_limiter_expiry(hass: HomeAssistant, freezer) -> None:
     """Entries older than one hour expire."""
     mgr = _manager(hass)
     ip = ip_address("198.51.100.1")
-    for _ in range(LIMIT_GLOBAL):
+    for _ in range(LIMIT_GLOBAL_HARD):
         mgr.record_code_failure(ip)
     assert mgr.limited(ip)
     freezer.tick(timedelta(hours=1, seconds=1))
@@ -170,7 +204,7 @@ async def test_limiter_bounded(hass: HomeAssistant) -> None:
     """More than 10,000 tracked IPs evicts the oldest."""
     mgr = _manager(hass)
     for n in range(10_001):
-        mgr.record_id_failure(_ip(n))
+        mgr._record_ip(_ip(n), dt_util.utcnow())
     assert len(mgr._ip_failures) == 10_000
     assert _ip(0) not in mgr._ip_failures
     assert _ip(10_000) in mgr._ip_failures
@@ -240,13 +274,40 @@ def _fixed_time(freezer) -> None:
 
 
 async def test_wrong_id_404(hass: HomeAssistant, hass_client_no_auth) -> None:
-    """Wrong id → 404 and the native counter is incremented."""
-    await _setup(hass)
+    """Wrong id → 404 like any unknown URL: no native or limiter accounting.
+
+    Counting wrong ids would let anyone without the secret id get a (spoofed)
+    address banned or rate-limited.
+    """
+    rt, mgr = await _setup(hass, threshold=1)
     client = await hass_client_no_auth()
-    resp = await client.get("/api/ha_firewall/unlock/nope")
-    assert resp.status == 404
-    assert await resp.text() == "Not found"
-    assert _failed(hass) == 1
+    for _ in range(10):
+        resp = await client.get("/api/ha_firewall/unlock/nope")
+        assert resp.status == 404
+        assert await resp.text() == "Not found"
+        resp = await client.post("/api/ha_firewall/unlock/nope", data={"code": "1"})
+        assert resp.status == 404
+    assert _failed(hass) == 0
+    assert not hass.http.app[KEY_BAN_MANAGER].ip_bans_lookup
+    assert not mgr._ip_failures
+    assert (await client.get(URL)).status == 200
+
+
+async def test_wrong_id_cannot_ban_spoofed_victim(
+    hass: HomeAssistant, hass_client_no_auth
+) -> None:
+    """Ban poisoning: wrong-id requests with a victim's forwarded IP ban nobody."""
+    await _setup(hass, threshold=3)
+    client = await hass_client_no_auth()
+    victim = {"X-Forwarded-For": "198.51.100.200"}
+    for _ in range(10):
+        resp = await client.post(
+            "/api/ha_firewall/unlock/guess", data={"code": "123456"}, headers=victim
+        )
+        assert resp.status == 404
+    assert not hass.http.app[KEY_BAN_MANAGER].ip_bans_lookup
+    resp = await client.get(URL, headers=victim)
+    assert resp.status == 200
 
 
 async def test_get_form(hass: HomeAssistant, hass_client_no_auth) -> None:
@@ -352,7 +413,11 @@ async def test_ban_at_threshold(hass: HomeAssistant, hass_client_no_auth) -> Non
             assert (await client.post(URL, data={"code": code})).status == 403
         add_ban.assert_not_called()
         assert (await client.post(URL, data={"code": code})).status == 403
-        add_ban.assert_awaited_once_with(ip_address("127.0.0.1"))
+        # Both spellings, so the IPv4-mapped form cannot evade the ban.
+        assert [c.args[0] for c in add_ban.await_args_list] == [
+            ip_address("127.0.0.1"),
+            ip_address("::ffff:127.0.0.1"),
+        ]
 
 
 async def test_limiter_429(hass: HomeAssistant, hass_client_no_auth) -> None:
@@ -366,6 +431,37 @@ async def test_limiter_429(hass: HomeAssistant, hass_client_no_auth) -> None:
     assert resp.status == 429
     assert "Too many attempts. Try again later." in await resp.text()
     assert not _manager_unlocked(hass)
+    # The form is rate-limited as well.
+    resp = await client.get(URL)
+    assert resp.status == 429
+    assert "<form" not in await resp.text()
+
+
+async def test_concurrent_burst_respects_limit(
+    hass: HomeAssistant, hass_client_no_auth
+) -> None:
+    """A parallel burst of wrong codes gets exactly LIMIT_PER_IP verifications (TOCTOU)."""
+    rt, mgr = await _setup(hass, threshold=None)
+    client = await hass_client_no_auth()
+    code = _wrong(_code(SECRET, _now()))
+    # Hold the manager lock so all 50 requests pass the early check and
+    # queue up concurrently before the first one is verified.
+    await mgr._lock.acquire()
+    tasks = [
+        asyncio.ensure_future(client.post(URL, data={"code": code}))
+        for _ in range(50)
+    ]
+    for _ in range(10_000):  # the frozen clock makes timed sleeps hang
+        await asyncio.sleep(0)
+        if len(mgr._lock._waiters or ()) == 50:
+            break
+    assert len(mgr._lock._waiters) == 50
+    mgr._lock.release()
+    responses = await asyncio.gather(*tasks)
+    statuses = sorted(r.status for r in responses)
+    assert statuses.count(403) == LIMIT_PER_IP
+    assert statuses.count(429) == 50 - LIMIT_PER_IP
+    assert len(mgr._global_failures) == LIMIT_PER_IP
 
 
 def _manager_unlocked(hass: HomeAssistant) -> bool:
@@ -394,6 +490,50 @@ async def test_minutes_read_at_grant_time(hass: HomeAssistant, hass_client_no_au
     assert mgr._grants[ip_address("127.0.0.1")] == dt_util.utcnow() + timedelta(minutes=5)
 
 
+@pytest.mark.parametrize(("minutes", "expected"), [(0, 5), (-3, 5), (100_000, 1440)])
+async def test_minutes_clamped_at_grant_time(
+    hass: HomeAssistant, minutes: int, expected: int
+) -> None:
+    """Out-of-range durations are clamped when a grant is made."""
+    mgr = _manager(hass, minutes_getter=lambda: minutes)
+    ip = ip_address("198.51.100.1")
+    result, expiry = await mgr.async_try_unlock(ip, _code(SECRET, _now()))
+    assert result is UnlockResult.OK
+    assert expiry == dt_util.utcnow() + timedelta(minutes=expected)
+
+
+async def test_clock_set_back_does_not_extend_grant(hass: HomeAssistant) -> None:
+    """The grant also ends at its monotonic deadline (wall clock moved back)."""
+    mgr = _manager(hass)
+    ip = ip_address("198.51.100.1")
+    assert (await mgr.async_try_unlock(ip, _code(SECRET, _now())))[0] is UnlockResult.OK
+    deadline = mgr._deadlines[ip]
+    earlier = dt_util.utcnow() - timedelta(hours=5)
+    with patch("homeassistant.util.dt.utcnow", return_value=earlier):
+        assert mgr.is_unlocked(ip)
+        with patch(
+            "custom_components.ha_firewall.unlock.time.monotonic",
+            return_value=deadline + 1,
+        ):
+            assert not mgr.is_unlocked(ip)
+    assert ip not in mgr._grants
+
+
+async def test_notification_failure_keeps_grant(
+    hass: HomeAssistant, hass_client_no_auth
+) -> None:
+    """A failing notification after the committed grant still returns 200."""
+    rt, mgr = await _setup(hass)
+    client = await hass_client_no_auth()
+    with patch(
+        "custom_components.ha_firewall.unlock.persistent_notification.async_create",
+        side_effect=RuntimeError("boom"),
+    ):
+        resp = await client.post(URL, data={"code": _code(SECRET, _now())})
+    assert resp.status == 200
+    assert _manager_unlocked(hass)
+
+
 async def test_no_logging_of_secrets_and_no_rdns(
     hass: HomeAssistant, hass_client_no_auth, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -413,6 +553,7 @@ async def test_no_logging_of_secrets_and_no_rdns(
         ),
     ):
         await client.get("/api/ha_firewall/unlock/wrong-id")
+        await client.post("/api/ha_firewall/unlock/wrong-id", data={"code": "1"})
         await client.get(URL)
         for _ in range(3):
             await client.post(URL, data={"code": _wrong(code)})
@@ -550,6 +691,8 @@ async def test_unavailable_record(
         path.write_text("{not json")
     elif kind == "wrong_shape":
         path.write_text(json.dumps({"version": 1, "data": []}))
+    else:
+        path.write_text("{}")
     rt, mgr = await _setup(hass, forwarded=True)
     # _setup already loaded; reload with the condition under test
     mgr2 = UnlockManager(
@@ -590,6 +733,52 @@ async def test_missing_record_is_fresh(hass: HomeAssistant) -> None:
     mgr = _manager(hass)
     await mgr.async_load()
     assert not mgr.unavailable
+
+
+def _envelope(**overrides) -> dict:
+    data = {"secret_id": secret_id(SECRET), "last_used_counter": 5}
+    data.update(overrides.pop("data", {}))
+    return {
+        "version": 1,
+        "minor_version": 1,
+        "key": "ha_firewall.unlock",
+        "data": data,
+        **overrides,
+    }
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        None,  # JSON null is malformed, not "missing"
+        _envelope(version=77),
+        _envelope(minor_version=-1),
+        _envelope(key="something.else"),
+        _envelope(data={"last_used_counter": -1}),
+        _envelope(data={"last_used_counter": True}),
+        _envelope(data={"secret_id": "not-a-secret-id"}),
+        [],
+    ],
+)
+async def test_malformed_record_fails_closed(hass: HomeAssistant, content) -> None:
+    """Records with a wrong identity, version or counter disable unlocking."""
+    path = Path(hass.config.path(".storage", "ha_firewall.unlock"))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(content))
+    mgr = _manager(hass)
+    await mgr.async_load()
+    assert mgr.unavailable
+
+
+async def test_valid_record_applies_counter(hass: HomeAssistant) -> None:
+    """A valid record of this secret raises the replay floor."""
+    path = Path(hass.config.path(".storage", "ha_firewall.unlock"))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(_envelope(data={"last_used_counter": 10**9})))
+    mgr = _manager(hass)
+    await mgr.async_load()
+    assert not mgr.unavailable
+    assert mgr._last_counter == 10**9
 
 
 async def test_banning_disabled(hass: HomeAssistant, hass_client_no_auth) -> None:
@@ -642,6 +831,9 @@ async def test_mapped_ipv6_banned_natively(
     assert resp.status == 403
     assert "Invalid code" not in await resp.text()
     assert "<form" not in await resp.text()
+    # the plain IPv4 spelling is banned as well (no evasion by unwrapping)
+    resp = await client.get(URL, headers={"X-Forwarded-For": FOREIGN})
+    assert resp.status == 403
     # a different client is unaffected
     resp = await client.get(URL, headers={"X-Forwarded-For": "203.0.113.6"})
     assert resp.status == 200
