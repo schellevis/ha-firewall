@@ -13,11 +13,13 @@ A Home Assistant custom integration (domain `ha_firewall`) that filters HTTP req
 
 Anyone or anything reachable via such an address (including a VPN you may consider "external") is trusted and bypasses all rules. If part of your private address space is not fully trusted, you cannot rely on the built-in "local" trust and should firewall that space at the network level.
 
+**Behind a reverse proxy** the client address is the one Home Assistant derives from `X-Forwarded-For` (`use_x_forwarded_for` / `trusted_proxies`). The firewall only believes a *local or trusted* client address if every address in the `X-Forwarded-For` chain is local or trusted as well: a chain such as `8.8.8.8, 10.0.0.1` (an outside address followed by a private hop) is treated as an unidentified client — never local, never unlocked, unknown country — so both rules apply. This cannot protect a proxy that passes a client-supplied `X-Forwarded-For` through **unchanged**: then the client controls the whole header and can claim any address, including a single private one or an allowed-country one. Configure the proxy to *append* the real client address (nginx: `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`, or overwrite it with `$remote_addr`) and keep `trusted_proxies` limited to the proxy itself.
+
 ## What it does
 
 - **Login lock** — the login flow (`/auth/authorize`, `/auth/login_flow`, `/auth/providers`) is only reachable from local/trusted networks and temporarily unlocked IPs. A foreign IP sees "Access denied"; brute-forcing the login form from abroad is impossible.
 - **Country filter** — every HTTP request from an IP whose country is not in your allowed list (or cannot be resolved) is refused with HTTP 403. Local, trusted and unlocked IPs always pass.
-- **Switches** — `switch.ha_firewall_login_lock` and `switch.ha_firewall_country_filter` turn each rule off instantly (emergency off).
+- **Switches** — `switch.ha_firewall_login_lock` and `switch.ha_firewall_country_filter` turn each rule off instantly (emergency off). They are configuration entities and **only administrators** may switch them: a call by a non-admin user (or a long-lived token of a non-admin user) is rejected with "Unauthorized". Calls without a user, such as automations triggered by an event, are allowed (only administrators can create or edit automations); a script started by a non-admin user runs as that user and is rejected as well. Anyone who controls these switches controls the firewall. If the request hook could not be installed (see Repairs), both switches are *unavailable*, because nothing is enforced.
 - **TOTP unlock** — a secret, unguessable URL (`/api/ha_firewall/unlock/<id>`) protected by a 6-digit TOTP code allowlists your IP for a configurable duration (5–1440 minutes), from anywhere in the world.
 - **Visibility** — a `sensor.ha_firewall_blocked_today` counter, `ha_firewall_blocked` / `ha_firewall_unlocked` events, and Repairs issues for unsafe configuration.
 
@@ -82,7 +84,17 @@ Options can be changed at any time and take effect with the next request; existi
    `/api/ha_firewall/unlock/<secret-id>`
 3. Enter the 6-digit code from your authenticator app. Your IP is allowlisted for the configured duration; a persistent notification shows the IP, country and expiry.
 
-Protections on the unlock URL: a 256-bit random path, TOTP with replay protection (each code works at most once), a per-IP limiter (5 wrong attempts/hour) and a global wrong-code limiter (20/hour). Banned IPs are rejected by Home Assistant before reaching it. If you lose the URL or secret, or suspect it leaked, use **Reset emergency unlock** in the integration options (you must be logged in to Home Assistant; it shows a new URL, secret and QR code and asks for a code from the *new* secret). This revokes all current unlocks and invalidates the old URL.
+Protections on the unlock URL:
+
+- a 256-bit random path; a wrong path is answered like any unknown URL (404) and is **not** counted anywhere, so nobody without the URL can get an address banned or rate-limited through it;
+- TOTP with replay protection (each code works at most once);
+- per source (an IPv4 address or an IPv6 `/64`): 5 wrong codes per hour, after which that source gets HTTP 429 (form included);
+- globally: after 20 wrong codes in an hour only sources *without* a wrong code may still try (one attempt each), so a few attackers who know the URL cannot lock you out; after 60 wrong codes in an hour nobody can try until the hour has passed (an absolute cap on guesses). When the first threshold is reached a persistent notification warns that the URL may have leaked;
+- wrong codes also count towards Home Assistant's own login-attempt ban (both the IPv4 and the IPv4-mapped IPv6 spelling of an address are banned). Banned IPs are rejected by Home Assistant before reaching the page.
+
+If you lose the URL or secret, or suspect it leaked, use **Reset emergency unlock** in the integration options (you must be logged in to Home Assistant; it shows a new URL, secret and QR code and asks for a code from the *new* secret). All current unlocks are revoked and the old URL stops working *before* the reset is confirmed. A reset also repairs an unreadable unlock record.
+
+An unlock applies to an **IP address, not to a person**: everyone behind the same public address (mobile carrier CGNAT, hotel or office Wi-Fi) passes the rules for the unlock duration. Prefer a short duration if you unlock from shared networks.
 
 ## Companion app
 
@@ -96,13 +108,16 @@ Protections on the unlock URL: a 256-bit random path, TOTP with replay protectio
 
 - Cloudhooks, Alexa and Google Assistant requests are not filtered (they arrive over the cloud websocket).
 - Already-open websocket connections are not closed when a grant expires or a switch is turned on; the rule applies to new requests.
-- Behind a reverse proxy you must set `http: use_x_forwarded_for: true` and `trusted_proxies`, otherwise every request looks like it comes from the proxy (local) and always passes.
-- The country filter fails open if the GeoIP database cannot be loaded (a Repairs issue is raised); the login lock keeps working.
+- Behind a reverse proxy you must set `http: use_x_forwarded_for: true` and `trusted_proxies`, otherwise every request looks like it comes from the proxy (local) and always passes. A proxy that passes the client's `X-Forwarded-For` through unchanged lets clients choose their own address (see trust boundary).
+- The country filter fails open if the GeoIP database cannot be loaded (a Repairs issue is raised); the login lock keeps working. A reload keeps the database that is already loaded in memory.
+- Country accuracy depends on DB-IP: the downloaded database is checked for size, format, type and two known addresses, but DB-IP publishes no checksum or signature for the Lite files, so a valid-looking but wrong database (served by DB-IP or a TLS-intercepting middlebox) would misclassify countries.
+- Blocked-request events and log lines are rate-limited: one per address and rule per hour, and at most 30 per minute in total (a summary line counts the rest). The blocked-today sensor counts every block. Paths in events, logs and the sensor attributes have control characters escaped and are cut to 200 characters. The sensor's last IP/path are visible to every user who can read the sensor.
 
 ## Privacy
 
 - **No visitor IP ever leaves the host.** GeoIP lookups are fully local. The only outbound request is the monthly download of the country database, sent with the generic `User-Agent: Mozilla/5.0` and no other identifying headers.
 - The GeoIP database is refreshed at most once a month (once per day check; downloads only when the month changes).
+- **Treat backups as sensitive.** The TOTP secret and the unlock id are stored in plain text in the config entry (`.storage/core.config_entries`) and therefore in every Home Assistant backup. Anyone who can read a (decrypted) backup can open the unlock URL and generate valid codes. Protect backups and their encryption key, and **reset the emergency unlock** after a backup may have been exposed (and after restoring an old backup, which brings back the old secret).
 - **Treat debug/access logs as sensitive.** Home Assistant core itself logs the request path — including the secret unlock path `/api/ha_firewall/unlock/<id>` — at DEBUG level under the `homeassistant.helpers.http` logger, and in the `aiohttp.access` log (INFO) when access logging is enabled. The integration cannot suppress this and never logs the unlock code or secret itself. Disable debug/access logging if the unlock path must not appear in logs.
 
 ## Attribution

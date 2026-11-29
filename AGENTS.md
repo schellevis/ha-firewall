@@ -16,7 +16,7 @@ TOTP unlock via a secret URL, two switches and a blocked-requests sensor. See
   - `const.py` — shared constants (domain, config keys, defaults, login/unlock paths, limits, GeoIP URL/paths, event and issue ids). Module-private tuning constants live in their module (e.g. `geoip.py` size limits and sentinels, `unlock.py` TOTP step and tracking caps).
   - `rules.py` — pure, I/O-free decision logic (`decide`, `parse_ip`, `parse_networks`, `is_login_path`, `is_unlock_path`). Its only Home Assistant import is `homeassistant.util.network.is_local`.
   - `runtime.py` — shared mutable runtime state (`FirewallRuntime`, immutable `FirewallSettings`, `BlockStats`).
-  - `hook.py` — the aiohttp request middleware and its install (`install_hook`); the middleware does no per-request I/O and no executor jobs.
+  - `hook.py` — the aiohttp request middleware, its install (`install_hook`) and the middleware-order self-check (`hook_order_ok`); the middleware does no per-request I/O and no executor jobs.
   - `unlock.py` — TOTP verification, the unlock view, the grant/limiter/persistence `UnlockManager`, and the HA native ban-accounting adapter `async_count_native_failure`.
   - `geoip.py` — DB-IP Lite MMDB download, validation, atomic swap and cached country lookup.
   - `config_flow.py` — config + options flows (settings and TOTP enrollment/reset).
@@ -73,9 +73,11 @@ Do not add network access to tests: the GeoIP download is exercised via the
   continues uninterrupted on options changes; options are applied in place (no
   reload).
 - Log hygiene (security-critical): never log the unlock id, unlock path, TOTP
-  code, secret or `User-Agent`, and never trigger reverse DNS. Failed unlock
-  attempts feed Home Assistant's native ban accounting via
-  `async_count_native_failure`; never call `process_wrong_login`.
+  code, secret or `User-Agent`, and never trigger reverse DNS. Wrong codes on
+  the valid unlock id feed Home Assistant's native ban accounting via
+  `async_count_native_failure` (wrong ids are not counted); never call
+  `process_wrong_login`. Attacker-controlled values (paths etc.) go through
+  `rules.sanitize` before they reach logs, events or entity attributes.
 - Translations: `translations/en.json` must stay byte-identical to
   `strings.json`; `translations/nl.json` carries the Dutch text with identical
   keys and the same `{placeholder}` tokens.
