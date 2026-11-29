@@ -31,6 +31,20 @@ Not filtered by design: **cloudhooks, Alexa and Google Assistant** traffic — t
 
 ## Installation
 
+### Option 1: HACS (recommended)
+
+Add the repository to HACS as a custom repository, then install the integration from there:
+
+1. In Home Assistant, open **HACS → (search icon) → Custom repositories**.
+2. Add `https://github.com/schellevis/ha-firewall` with category **Integration**.
+3. Find **HA Firewall** in HACS and click **Download**.
+4. Restart Home Assistant once (to load the custom integration code). No restart is needed afterwards; configuration changes are applied in place.
+5. In Home Assistant: **Settings → Devices & services → Add integration → "HA Firewall"**.
+
+Note: HACS needs access to the repository. While it is private, only GitHub accounts that can read it can install it this way.
+
+### Option 2: manual
+
 1. Copy `custom_components/ha_firewall` into your `config/custom_components/` directory.
 2. Restart Home Assistant once (to load the custom integration code). No restart is needed afterwards; configuration changes are applied in place.
 3. In Home Assistant: **Settings → Devices & services → Add integration → "HA Firewall"**.
