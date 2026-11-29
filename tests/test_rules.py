@@ -1,0 +1,160 @@
+"""Tests for the pure decision rules."""
+
+from ipaddress import ip_address
+
+import pytest
+
+from custom_components.ha_firewall.rules import (
+    Decision,
+    Rule,
+    decide,
+    is_login_path,
+    is_unlock_path,
+    parse_ip,
+    parse_networks,
+)
+
+
+def run(remote, path="/", *, trusted=(), unlocked=(), login_lock=True,
+        country_filter=True, countries=None, allowed=frozenset({"NL"}),
+        use_lookup=True):
+    consulted = []
+
+    def is_unlocked(ip):
+        consulted.append(ip)
+        return ip in unlocked
+
+    lookup = None
+    if use_lookup:
+        lookup = lambda ip: countries.get(str(ip)) if countries else None  # noqa: E731
+    d = decide(
+        remote=remote, path=path, trusted=list(trusted), is_unlocked=is_unlocked,
+        login_lock=login_lock, country_filter=country_filter,
+        lookup_country=lookup, allowed_countries=allowed,
+    )
+    return d, consulted
+
+
+PUBLIC_NL = "8.8.8.8"
+PUBLIC_US = "1.1.1.1"
+C = {PUBLIC_NL: "NL", PUBLIC_US: "US"}
+
+
+def test_parse_ip():
+    assert parse_ip("1.2.3.4") == ip_address("1.2.3.4")
+    assert parse_ip("::ffff:1.2.3.4") == ip_address("1.2.3.4")
+    assert parse_ip("2001:db8::1") == ip_address("2001:db8::1")
+    for bad in (None, "", "garbage"):
+        assert parse_ip(bad) is None
+
+
+def test_parse_networks():
+    nets = parse_networks(["10.0.0.0/8", "2001:db8::/32", "1.2.3.4"])
+    assert len(nets) == 3
+    with pytest.raises(ValueError):
+        parse_networks(["nope"])
+
+
+def test_paths():
+    for p in ("/auth/authorize", "/auth/login_flow", "/auth/login_flow/abc", "/auth/providers"):
+        assert is_login_path(p)
+    for p in ("/auth/token", "/auth/revoke", "/auth/link_user", "/auth/login_flowx", "/api/"):
+        assert not is_login_path(p)
+    assert is_unlock_path("/api/ha_firewall/unlock/x")
+    assert not is_unlock_path("/api/ha_firewall/unlockx")
+
+
+def test_row2_local_allowed_even_with_filters():
+    d, _ = run("192.168.1.5", "/auth/authorize", countries={"192.168.1.5": "US"})
+    assert d == Decision(True)
+    d, _ = run("127.0.0.1", "/auth/login_flow")
+    assert d.allowed
+
+
+def test_row2_trusted_public_network():
+    nets = parse_networks([f"{PUBLIC_US}/32"])
+    d, _ = run(PUBLIC_US, "/auth/authorize", trusted=nets, countries=C)
+    assert d.allowed and d.rule is None
+
+
+def test_mixed_family_trusted_no_exception():
+    nets = parse_networks(["2001:db8::/32"])
+    d, _ = run(PUBLIC_US, "/auth/authorize", trusted=nets, countries=C)
+    assert d.rule is Rule.LOGIN
+
+
+def test_row3_unlock_path_allowed():
+    d, _ = run(PUBLIC_US, "/api/ha_firewall/unlock/x", countries=C)
+    assert d.allowed
+
+
+def test_row4_unlocked_allows_login_and_foreign():
+    d, _ = run(PUBLIC_US, "/auth/authorize", unlocked={ip_address(PUBLIC_US)}, countries=C)
+    assert d.allowed
+    d, _ = run(PUBLIC_US, "/", unlocked={ip_address(PUBLIC_US)}, countries=C)
+    assert d.allowed
+
+
+def test_row5_login_lock_blocks_even_allowed_country():
+    d, _ = run(PUBLIC_NL, "/auth/authorize", countries=C)
+    assert d == Decision(False, Rule.LOGIN)
+
+
+def test_row5_login_lock_off_allows_allowed_country():
+    d, _ = run(PUBLIC_NL, "/auth/authorize", login_lock=False, countries=C)
+    assert d.allowed and d.country == "NL"
+
+
+def test_token_not_login_path():
+    d, _ = run(PUBLIC_NL, "/auth/token", countries=C)
+    assert d.allowed
+
+
+def test_row6_country_block():
+    d, _ = run(PUBLIC_US, "/", countries=C)
+    assert d == Decision(False, Rule.COUNTRY, "US")
+
+
+def test_row6_unknown_country_blocked():
+    d, _ = run("9.9.9.9", "/", countries=C)
+    assert d == Decision(False, Rule.COUNTRY, None)
+
+
+def test_row6_filter_off_allows():
+    d, _ = run(PUBLIC_US, "/", country_filter=False, countries=C)
+    assert d.allowed
+
+
+def test_row6_no_database_skipped():
+    d, _ = run(PUBLIC_US, "/", use_lookup=False)
+    assert d == Decision(True)
+
+
+def test_row7_allowed_country():
+    d, _ = run(PUBLIC_NL, "/", countries=C)
+    assert d == Decision(True, None, "NL")
+
+
+def test_country_case_insensitive():
+    d, _ = run(PUBLIC_NL, "/", countries={PUBLIC_NL: "nl"})
+    assert d.allowed and d.country == "NL"
+
+
+def test_ipv4_mapped_unwrapped():
+    d, _ = run("::ffff:192.168.1.5", "/auth/authorize")
+    assert d.allowed
+    d, _ = run(f"::ffff:{PUBLIC_US}", "/", countries=C)
+    assert d == Decision(False, Rule.COUNTRY, "US")
+
+
+@pytest.mark.parametrize("remote", [None, "", "garbage"])
+def test_unidentified_client(remote):
+    d, consulted = run(remote, "/auth/authorize", countries=C)
+    assert d == Decision(False, Rule.LOGIN)
+    d, consulted = run(remote, "/", login_lock=False, countries=C)
+    assert d == Decision(False, Rule.COUNTRY, None)
+    d, consulted = run(remote, "/", use_lookup=False)
+    assert d == Decision(True)
+    assert consulted == []
+    d, _ = run(remote, "/api/ha_firewall/unlock/x")
+    assert d.allowed

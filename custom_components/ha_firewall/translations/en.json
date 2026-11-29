@@ -1,0 +1,90 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Set up HA Firewall",
+        "description": "Traffic from local, private and link-local networks always passes. Configure which countries may reach Home Assistant, which extra networks to trust, and how long an emergency unlock lasts.",
+        "data": {
+          "allowed_countries": "Allowed countries",
+          "trusted_networks": "Trusted networks (IP or CIDR)",
+          "unlock_minutes": "Emergency unlock duration (minutes)"
+        }
+      },
+      "totp": {
+        "title": "Set up emergency unlock",
+        "description": "Save this emergency unlock URL somewhere safe (not in Home Assistant): {unlock_url}\n\nPath: `{unlock_path}`\n\nAdd this secret to your authenticator app: `{secret}`\n\n{qr_code}\n\nThen enter the 6-digit code to confirm.",
+        "data": {
+          "code": "Authentication code"
+        }
+      }
+    },
+    "error": {
+      "invalid_network": "One of the trusted networks is not a valid IP address or CIDR network.",
+      "no_countries": "Select at least one allowed country.",
+      "invalid_code": "Invalid code. Try again."
+    },
+    "abort": {
+      "single_instance_allowed": "Already configured. HA Firewall can only be set up once."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "HA Firewall options",
+        "menu_options": {
+          "settings": "Settings",
+          "reset_unlock": "Reset emergency unlock"
+        }
+      },
+      "settings": {
+        "title": "HA Firewall settings",
+        "data": {
+          "allowed_countries": "Allowed countries",
+          "trusted_networks": "Trusted networks (IP or CIDR)",
+          "unlock_minutes": "Emergency unlock duration (minutes)"
+        }
+      },
+      "reset_unlock": {
+        "title": "Reset emergency unlock",
+        "description": "This generates a new unlock URL and secret; the old ones stop working and all current unlocks are revoked. Save this new emergency unlock URL somewhere safe (not in Home Assistant): {unlock_url}\n\nPath: `{unlock_path}`\n\nAdd this secret to your authenticator app: `{secret}`\n\n{qr_code}\n\nThen enter the 6-digit code to confirm.",
+        "data": {
+          "code": "Authentication code"
+        }
+      }
+    },
+    "error": {
+      "invalid_network": "One of the trusted networks is not a valid IP address or CIDR network.",
+      "no_countries": "Select at least one allowed country.",
+      "invalid_code": "Invalid code. Try again."
+    }
+  },
+  "entity": {
+    "switch": {
+      "login_lock": {
+        "name": "Login lock"
+      },
+      "country_filter": {
+        "name": "Country filter"
+      }
+    },
+    "sensor": {
+      "blocked_today": {
+        "name": "Blocked today"
+      }
+    }
+  },
+  "issues": {
+    "login_attempts_threshold_disabled": {
+      "title": "HA Firewall needs Home Assistant's login attempt threshold",
+      "description": "HA Firewall relies on Home Assistant's built-in brute-force protection, but the login attempt threshold is currently disabled. Add the following to your configuration.yaml and restart Home Assistant:\n\n```yaml\nhttp:\n  ip_ban_enabled: true\n  login_attempts_threshold: 5\n```\n\nWithout it, failed unlock attempts and failed logins are not counted and never banned."
+    },
+    "hook_failed": {
+      "title": "HA Firewall could not attach to the web server",
+      "description": "The firewall could not attach to the web server and is NOT protecting Home Assistant. Check the logs and report the Home Assistant version."
+    },
+    "geoip_unavailable": {
+      "title": "HA Firewall country database unavailable",
+      "description": "The country database could not be loaded or downloaded. The country filter is temporarily NOT blocking anything; the login lock still works."
+    }
+  }
+}

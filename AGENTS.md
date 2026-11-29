@@ -1,0 +1,81 @@
+# AGENTS.md
+
+Instructions for automated agents and contributors working in this repository.
+
+## What this repository is
+
+A Home Assistant custom integration, domain `ha_firewall`, that filters HTTP
+requests to Home Assistant's own aiohttp web server: a login lock (login flow
+reachable only from local/trusted/unlocked IPs), a country filter, emergency
+TOTP unlock via a secret URL, two switches and a blocked-requests sensor. See
+`README.md` for user-facing behaviour, the trust boundary and limitations.
+
+## Repository layout
+
+- `custom_components/ha_firewall/` — the integration.
+  - `const.py` — all constants (domain, config keys, defaults, path/limit/GeoIP constants). Keep new constants here, not inline.
+  - `rules.py` — pure, I/O-free decision logic (`decide`, `parse_ip`, `parse_networks`, `is_login_path`, `is_unlock_path`). Its only Home Assistant import is `homeassistant.util.network.is_local`.
+  - `runtime.py` — shared mutable runtime state (`FirewallRuntime`, immutable `FirewallSettings`, `BlockStats`).
+  - `hook.py` — the aiohttp request middleware and its install (`install_hook`); the middleware does no per-request I/O and no executor jobs.
+  - `unlock.py` — TOTP verification, the unlock view, the grant/limiter/persistence `UnlockManager`, and the HA native ban-accounting adapter `async_count_native_failure`.
+  - `geoip.py` — DB-IP Lite MMDB download, validation, atomic swap and cached country lookup.
+  - `config_flow.py` — config + options flows (settings and TOTP enrollment/reset).
+  - `switch.py`, `sensor.py` — the two switches and the blocked-today sensor.
+  - `__init__.py` — integration setup/unload/remove wiring.
+  - `strings.json`, `translations/en.json`, `translations/nl.json` — UI strings.
+  - `manifest.json` — integration manifest (`single_config_entry: true`, `config_flow: true`).
+- `hacs.json` — HACS metadata (min Home Assistant `2026.10.0`).
+- `tests/` — pytest suite (pytest-homeassistant-custom-component).
+- `pyproject.toml` — pytest config (`asyncio_mode = "auto"`, `testpaths = ["tests"]`).
+- `requirements_test.txt` — pinned test/dev dependencies.
+
+## Development environment
+
+Create the venv with [uv](https://docs.astral.sh/uv/) and Python 3.14 from the
+repository root:
+
+```bash
+uv venv --python 3.14 .venv
+uv pip install --python .venv/bin/python -r requirements_test.txt
+```
+
+## Running the tests
+
+From the repository root, always run with `PYTHONDONTWRITEBYTECODE=1` and
+`-p no:cacheprovider` so concurrent runs share no mutable cache and no `.pyc`
+files are written:
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest -p no:cacheprovider -q
+```
+
+`tests/conftest.py` overrides the `hass_config_dir` fixture to a per-test
+temporary directory, so Home Assistant writes (`.storage/*`, `ip_bans.yaml`,
+`ha_firewall/*`) never land inside the package's `testing_config` under `.venv`.
+Do not add network access to tests: the GeoIP download is exercised via the
+`aioclient_mock` fixture (patch `GeoIPDatabase.async_update` with an
+`AsyncMock(return_value=False)` in integration tests).
+
+## Conventions (as evident in the code)
+
+- Python 3.14; `from __future__ import annotations`, full type hints,
+  `StrEnum`, and `@dataclass(frozen=True, slots=True)` for immutable value
+  types.
+- Config/option flow schemas use `probatio` (not `voluptuous`); selectors from
+  `homeassistant.helpers.selector`.
+- All blocking file I/O and CPU-heavy work runs through
+  `hass.async_add_executor_job`; the request middleware performs no I/O and no
+  executor jobs (keep it that way).
+- Settings are immutable and swapped in a single assignment so enforcement
+  continues uninterrupted on options changes; options are applied in place (no
+  reload).
+- Log hygiene (security-critical): never log the unlock id, unlock path, TOTP
+  code, secret or `User-Agent`, and never trigger reverse DNS. Failed unlock
+  attempts feed Home Assistant's native ban accounting via
+  `async_count_native_failure`; never call `process_wrong_login`.
+- Translations: `translations/en.json` must stay byte-identical to
+  `strings.json`; `translations/nl.json` carries the Dutch text with identical
+  keys and the same `{placeholder}` tokens.
+- Entity naming uses `_attr_has_entity_name = True` plus
+  `_attr_translation_key`; unique ids are `<entry_id>_<key>`.
+- Workers never commit, push, reset or revert. Git state is left to the user.

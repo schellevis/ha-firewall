@@ -1,0 +1,90 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "HA Firewall instellen",
+        "description": "Verkeer vanuit lokale, privé- en link-local-netwerken krijgt altijd toegang. Stel in welke landen Home Assistant bereiken mogen, welke extra netwerken vertrouwd worden en hoe lang een nood-release geldig is.",
+        "data": {
+          "allowed_countries": "Toegestane landen",
+          "trusted_networks": "Vertrouwde netwerken (IP of CIDR)",
+          "unlock_minutes": "Duur nood-release (minuten)"
+        }
+      },
+      "totp": {
+        "title": "Nood-release instellen",
+        "description": "Bewaar deze nood-release-URL op een veilige plek (niet in Home Assistant): {unlock_url}\n\nPad: `{unlock_path}`\n\nVoeg dit geheim toe aan je authenticator-app: `{secret}`\n\n{qr_code}\n\nVoer daarna de 6-cijferige code in om te bevestigen.",
+        "data": {
+          "code": "Authenticatiecode"
+        }
+      }
+    },
+    "error": {
+      "invalid_network": "Een van de vertrouwde netwerken is geen geldig IP-adres of CIDR-netwerk.",
+      "no_countries": "Selecteer minstens één toegestaan land.",
+      "invalid_code": "Ongeldige code. Probeer het opnieuw."
+    },
+    "abort": {
+      "single_instance_allowed": "Al geconfigureerd. HA Firewall kan slechts één keer worden ingesteld."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Opties voor HA Firewall",
+        "menu_options": {
+          "settings": "Instellingen",
+          "reset_unlock": "Nood-release opnieuw instellen"
+        }
+      },
+      "settings": {
+        "title": "Instellingen voor HA Firewall",
+        "data": {
+          "allowed_countries": "Toegestane landen",
+          "trusted_networks": "Vertrouwde netwerken (IP of CIDR)",
+          "unlock_minutes": "Duur nood-release (minuten)"
+        }
+      },
+      "reset_unlock": {
+        "title": "Nood-release opnieuw instellen",
+        "description": "Hiermee worden een nieuwe release-URL en een nieuw geheim gegenereerd; de oude werken niet meer en alle actuele releases worden ingetrokken. Bewaar deze nieuwe nood-release-URL op een veilige plek (niet in Home Assistant): {unlock_url}\n\nPad: `{unlock_path}`\n\nVoeg dit geheim toe aan je authenticator-app: `{secret}`\n\n{qr_code}\n\nVoer daarna de 6-cijferige code in om te bevestigen.",
+        "data": {
+          "code": "Authenticatiecode"
+        }
+      }
+    },
+    "error": {
+      "invalid_network": "Een van de vertrouwde netwerken is geen geldig IP-adres of CIDR-netwerk.",
+      "no_countries": "Selecteer minstens één toegestaan land.",
+      "invalid_code": "Ongeldige code. Probeer het opnieuw."
+    }
+  },
+  "entity": {
+    "switch": {
+      "login_lock": {
+        "name": "Vergrendeling aanmeldscherm"
+      },
+      "country_filter": {
+        "name": "Landenfilter"
+      }
+    },
+    "sensor": {
+      "blocked_today": {
+        "name": "Vandaag geblokkeerd"
+      }
+    }
+  },
+  "issues": {
+    "login_attempts_threshold_disabled": {
+      "title": "HA Firewall heeft de drempel voor aanmeldpogingen van Home Assistant nodig",
+      "description": "HA Firewall vertrouwt op de ingebouwde brute-forcebescherming van Home Assistant, maar de drempel voor aanmeldpogingen staat momenteel uit. Voeg het volgende toe aan je configuration.yaml en start Home Assistant opnieuw:\n\n```yaml\nhttp:\n  ip_ban_enabled: true\n  login_attempts_threshold: 5\n```\n\nZonder deze instelling worden mislukte release-pogingen en mislukte aanmeldingen niet geteld en nooit verbannen."
+    },
+    "hook_failed": {
+      "title": "HA Firewall kon niet worden gekoppeld aan de webserver",
+      "description": "De firewall kon niet worden gekoppeld aan de webserver en beschermt Home Assistant NIET. Controleer de logboeken en meld dit samen met het Home Assistant-versienummer."
+    },
+    "geoip_unavailable": {
+      "title": "Landendatabase van HA Firewall niet beschikbaar",
+      "description": "De landendatabase kon niet worden geladen of gedownload. Het landenfilter blokkeert tijdelijk NIETS; de vergrendeling van het aanmeldscherm werkt nog steeds."
+    }
+  }
+}

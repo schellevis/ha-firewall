@@ -1,0 +1,15 @@
+{
+  "domain": "ha_firewall",
+  "name": "HA Firewall",
+  "after_dependencies": ["cloud"],
+  "codeowners": [],
+  "config_flow": true,
+  "dependencies": ["http"],
+  "documentation": "https://github.com/",
+  "integration_type": "service",
+  "iot_class": "local_push",
+  "issue_tracker": "https://github.com/",
+  "requirements": ["maxminddb==3.3.0", "pyotp==2.10.0", "PyQRCode==1.2.1"],
+  "single_config_entry": true,
+  "version": "0.1.0"
+}

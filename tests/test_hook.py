@@ -1,0 +1,423 @@
+"""Tests for the HA Firewall request hook and runtime state."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from ipaddress import ip_address, ip_network
+import logging
+from unittest.mock import patch
+
+from aiohttp import web, web_app
+from homeassistant.components.http import HomeAssistantView
+from homeassistant.components.http.ban import KEY_BAN_MANAGER
+from homeassistant.core import HomeAssistant
+from homeassistant.setup import async_setup_component
+from homeassistant.util import dt as dt_util
+from pytest_homeassistant_custom_component.common import async_capture_events
+import pytest
+
+from custom_components.ha_firewall.const import (
+    DOMAIN,
+    EVENT_BLOCKED,
+    HOOK_INSTALLED_KEY,
+)
+from custom_components.ha_firewall.hook import install_hook
+from custom_components.ha_firewall.runtime import (
+    BlockStats,
+    FirewallRuntime,
+    FirewallSettings,
+)
+from custom_components.ha_firewall.unlock import UNLOCK_MANAGER_KEY
+
+FOREIGN = "203.0.113.5"
+LOGIN_MSG = {"message": "Login is only possible from your home network."}
+COUNTRY_MSG = {"message": "Access from your location is not allowed."}
+
+
+class FakeGeoIP:
+    """Duck-typed GeoIPDatabase."""
+
+    def __init__(self, mapping: dict[str, str | None], loaded: bool = True) -> None:
+        self.mapping = mapping
+        self.loaded = loaded
+
+    def lookup(self, ip):
+        return self.mapping.get(str(ip))
+
+
+class _TestView(HomeAssistantView):
+    url = "/api/hafw_test"
+    name = "api:hafw_test"
+    requires_auth = False
+
+    async def get(self, request):
+        return web.Response(text="ok")
+
+
+def _runtime(**kwargs) -> FirewallRuntime:
+    settings = kwargs.pop(
+        "settings", FirewallSettings(frozenset({"NL"}), (), 60)
+    )
+    kwargs.setdefault("geoip", FakeGeoIP({FOREIGN: "US", "203.0.113.7": "NL"}))
+    return FirewallRuntime(entry_id="entry", settings=settings, **kwargs)
+
+
+async def _setup_http(hass: HomeAssistant) -> None:
+    assert await async_setup_component(
+        hass,
+        "http",
+        {
+            "http": {
+                "use_x_forwarded_for": True,
+                "trusted_proxies": ["127.0.0.1"],
+                "login_attempts_threshold": 5,
+            }
+        },
+    )
+    await hass.async_block_till_done()
+    hass.http.register_view(_TestView)
+
+
+@pytest.fixture(params=["before", "after"])
+async def env(hass: HomeAssistant, hass_client_no_auth, request):
+    """HTTP app with runtime and hook installed (timing parameterized)."""
+    await _setup_http(hass)
+    hass.data[DOMAIN] = _runtime()
+    if request.param == "before":
+        assert hass.http.app.frozen is False
+        assert install_hook(hass) is True
+        client = await hass_client_no_auth()
+    else:
+        client = await hass_client_no_auth()
+        resp = await client.get("/api/hafw_test", headers={"X-Forwarded-For": FOREIGN})
+        assert resp.status == 200  # not installed yet; warms the route cache
+        assert hass.http.app.frozen is True
+        assert install_hook(hass) is True
+    return client
+
+
+def _xff(ip: str) -> dict[str, str]:
+    return {"X-Forwarded-For": ip}
+
+
+def test_aiohttp_internals_present() -> None:
+    """The private aiohttp attributes the hook relies on exist."""
+    app = web.Application()
+    assert hasattr(app, "_middlewares_handlers")
+    assert hasattr(app, "_run_middlewares")
+    assert callable(web_app._cached_build_middleware.cache_clear)
+
+
+async def test_install_idempotent(hass: HomeAssistant, hass_client_no_auth) -> None:
+    """Installing twice adds exactly one middleware, innermost."""
+    await _setup_http(hass)
+    client = await hass_client_no_auth()
+    assert hass.http.app.frozen
+    before = hass.http.app._middlewares_handlers
+    assert install_hook(hass) is True
+    after = hass.http.app._middlewares_handlers
+    assert install_hook(hass) is True
+    assert hass.http.app._middlewares_handlers is after
+    assert len(after) == len(before) + 1
+    assert after[0][0].__name__ == "firewall_middleware"
+    assert after[1:] == before
+    assert client is not None
+
+
+async def test_install_idempotent_unfrozen(hass: HomeAssistant) -> None:
+    """The append path is idempotent too."""
+    await _setup_http(hass)
+    n = len(hass.http.app.middlewares)
+    assert install_hook(hass) is True
+    assert install_hook(hass) is True
+    assert len(hass.http.app.middlewares) == n + 1
+
+
+async def test_install_failure_returns_false(
+    hass: HomeAssistant, hass_client_no_auth, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Unsupported internals leave the app unchanged; retry succeeds."""
+    await _setup_http(hass)
+    await hass_client_no_auth()
+    app = hass.http.app
+    handlers = app._middlewares_handlers
+    run = app._run_middlewares
+
+    app._middlewares_handlers = list(handlers)
+    wrong = app._middlewares_handlers
+    assert install_hook(hass) is False
+    assert app._middlewares_handlers is wrong
+    assert app._run_middlewares == run
+    assert not hass.data.get(HOOK_INSTALLED_KEY)
+    app._middlewares_handlers = handlers
+
+    with patch.object(web_app, "_cached_build_middleware", object()):
+        assert install_hook(hass) is False
+    assert app._middlewares_handlers is handlers
+    assert app._run_middlewares == run
+    assert not hass.data.get(HOOK_INSTALLED_KEY)
+    assert "Could not install" in caplog.text
+
+    assert install_hook(hass) is True
+    assert len(app._middlewares_handlers) == len(handlers) + 1
+    assert install_hook(hass) is True
+    assert len(app._middlewares_handlers) == len(handlers) + 1
+
+
+async def test_install_rolls_back_when_cache_clear_fails(
+    hass: HomeAssistant, hass_client_no_auth
+) -> None:
+    """A failing cache_clear restores the original handlers."""
+    await _setup_http(hass)
+    await hass_client_no_auth()
+    app = hass.http.app
+    handlers = app._middlewares_handlers
+    run = app._run_middlewares
+
+    class Broken:
+        def cache_clear(self):
+            raise RuntimeError("boom")
+
+    with patch.object(web_app, "_cached_build_middleware", Broken()):
+        assert install_hook(hass) is False
+    assert app._middlewares_handlers is handlers
+    assert app._run_middlewares == run
+
+
+async def test_cache_regression(hass: HomeAssistant, hass_client_no_auth) -> None:
+    """A route served before installation is filtered after installation."""
+    await _setup_http(hass)
+    hass.data[DOMAIN] = _runtime()
+    client = await hass_client_no_auth()
+    resp = await client.get("/api/hafw_test", headers=_xff("8.8.8.8"))
+    assert resp.status == 200
+    assert await resp.text() == "ok"
+    assert install_hook(hass) is True
+    resp = await client.get("/api/hafw_test", headers=_xff("8.8.8.8"))
+    assert resp.status == 403
+    assert await resp.json() == COUNTRY_MSG
+
+
+async def test_foreign_blocked_by_firewall(env, hass: HomeAssistant) -> None:
+    """The firewall sees the forwarded IP and blocks with JSON per R2."""
+    events = async_capture_events(hass, EVENT_BLOCKED)
+    resp = await env.get("/api/hafw_test", headers=_xff(FOREIGN))
+    assert resp.status == 403
+    assert resp.content_type == "application/json"
+    assert await resp.json() == COUNTRY_MSG
+    await hass.async_block_till_done()
+    assert len(events) == 1
+    assert set(events[0].data) == {"ip", "country", "path", "method", "rule"}
+    assert events[0].data == {
+        "ip": FOREIGN,
+        "country": "US",
+        "path": "/api/hafw_test",
+        "method": "GET",
+        "rule": "country",
+    }
+    assert FOREIGN not in await resp.text()
+
+
+async def test_html_for_non_api_path(env) -> None:
+    """Non /api/ and /auth/ paths get the HTML page."""
+    resp = await env.get("/lovelace/0", headers=_xff(FOREIGN))
+    assert resp.status == 403
+    assert resp.content_type == "text/html"
+    text = await resp.text()
+    assert "Access denied" in text
+    assert "Access from your location is not allowed." in text
+    assert FOREIGN not in text
+
+
+async def test_local_forwarded_allowed(env) -> None:
+    """A forwarded private address is allowed."""
+    resp = await env.get("/api/hafw_test", headers=_xff("192.168.1.10"))
+    assert resp.status == 200
+    assert await resp.text() == "ok"
+
+
+async def test_native_ban_wins(env, hass: HomeAssistant) -> None:
+    """A natively banned address gets HA's 403 and no firewall event."""
+    events = async_capture_events(hass, EVENT_BLOCKED)
+    await hass.http.app[KEY_BAN_MANAGER].async_add_ban(ip_address("203.0.113.9"))
+    resp = await env.get("/api/hafw_test", headers=_xff("203.0.113.9"))
+    assert resp.status == 403
+    assert "message" not in (await resp.text())
+    await hass.async_block_till_done()
+    assert events == []
+
+
+async def test_supervisor_socket_allowed(env) -> None:
+    """Supervisor unix socket requests are allowed."""
+    with patch(
+        "custom_components.ha_firewall.hook.is_supervisor_unix_socket_request",
+        return_value=True,
+    ):
+        resp = await env.get("/api/hafw_test", headers=_xff(FOREIGN))
+    assert resp.status == 200
+
+
+async def test_login_lock_authorize_html(env) -> None:
+    """Foreign allowed-country IP is blocked on /auth/authorize (HTML)."""
+    resp = await env.get("/auth/authorize", headers=_xff("203.0.113.7"))
+    assert resp.status == 403
+    assert resp.content_type == "text/html"
+    text = await resp.text()
+    assert "Access denied" in text
+    assert "Login is only possible from your home network." in text
+
+
+async def test_login_flow_json(env) -> None:
+    """Login flow POST is blocked with JSON."""
+    resp = await env.post("/auth/login_flow", json={}, headers=_xff("203.0.113.7"))
+    assert resp.status == 403
+    assert await resp.json() == LOGIN_MSG
+
+
+async def test_authorize_local_not_blocked(env) -> None:
+    """Local clients (no X-Forwarded-For) are not blocked."""
+    resp = await env.get("/auth/authorize")
+    assert resp.status != 403 or "Access denied" not in await resp.text()
+
+
+async def test_trusted_network_not_blocked(env, hass: HomeAssistant) -> None:
+    """A trusted network passes the login lock and country filter."""
+    hass.data[DOMAIN].settings = FirewallSettings(
+        frozenset({"NL"}), (ip_network("203.0.113.0/24"),), 60
+    )
+    resp = await env.get("/api/hafw_test", headers=_xff(FOREIGN))
+    assert resp.status == 200
+    resp = await env.get("/auth/authorize", headers=_xff(FOREIGN))
+    assert "Access denied" not in await resp.text()
+
+
+async def test_unlocked_not_blocked(env, hass: HomeAssistant) -> None:
+    """An unlocked IP passes."""
+
+    class Mgr:
+        def is_unlocked(self, ip):
+            return str(ip) == FOREIGN
+
+    hass.data[UNLOCK_MANAGER_KEY] = Mgr()
+    resp = await env.get("/api/hafw_test", headers=_xff(FOREIGN))
+    assert resp.status == 200
+    resp = await env.get("/api/hafw_test", headers=_xff("203.0.113.6"))
+    assert resp.status == 403
+
+
+async def test_token_not_blocked_by_login_lock(
+    hass: HomeAssistant, hass_client_no_auth
+) -> None:
+    """/auth/token from an allowed country is answered by HA itself."""
+    await _setup_http(hass)
+    assert await async_setup_component(hass, "auth", {})
+    hass.data[DOMAIN] = _runtime()
+    assert install_hook(hass)
+    client = await hass_client_no_auth()
+    resp = await client.post(
+        "/auth/token",
+        data={
+            "grant_type": "refresh_token",
+            "client_id": "http://example/",
+            "refresh_token": "invalid",
+        },
+        headers=_xff("203.0.113.7"),
+    )
+    assert resp.status == 400
+    assert (await resp.json())["error"] == "invalid_grant"
+    resp = await client.post(
+        "/auth/login_flow", json={}, headers=_xff("203.0.113.7")
+    )
+    assert resp.status == 403
+    assert await resp.json() == LOGIN_MSG
+
+
+async def test_country_filter_without_geoip(env, hass: HomeAssistant) -> None:
+    """No database (or not loaded) means the country rule is skipped."""
+    hass.data[DOMAIN].geoip = None
+    resp = await env.get("/api/hafw_test", headers=_xff(FOREIGN))
+    assert resp.status == 200
+    hass.data[DOMAIN].geoip = FakeGeoIP({}, loaded=False)
+    resp = await env.get("/api/hafw_test", headers=_xff(FOREIGN))
+    assert resp.status == 200
+
+
+async def test_switches_off(env, hass: HomeAssistant) -> None:
+    """Rules switched off take effect immediately."""
+    hass.data[DOMAIN].country_filter = False
+    resp = await env.get("/api/hafw_test", headers=_xff(FOREIGN))
+    assert resp.status == 200
+    hass.data[DOMAIN].login_lock = False
+    resp = await env.get("/auth/login_flow", headers=_xff(FOREIGN))
+    assert resp.status != 403 or "message" not in await resp.json()
+
+
+async def test_runtime_absent_passthrough(env, hass: HomeAssistant) -> None:
+    """Without runtime everything passes."""
+    hass.data.pop(DOMAIN)
+    resp = await env.get("/api/hafw_test", headers=_xff(FOREIGN))
+    assert resp.status == 200
+
+
+async def test_settings_read_per_request(env, hass: HomeAssistant) -> None:
+    """Replacing settings applies from the next request."""
+    resp = await env.get("/api/hafw_test", headers=_xff(FOREIGN))
+    assert resp.status == 403
+    hass.data[DOMAIN].settings = FirewallSettings(frozenset({"US"}), (), 60)
+    resp = await env.get("/api/hafw_test", headers=_xff(FOREIGN))
+    assert resp.status == 200
+
+
+def test_settings_frozen() -> None:
+    """FirewallSettings is immutable."""
+    s = FirewallSettings(frozenset({"NL"}), (), 60)
+    with pytest.raises(AttributeError):
+        s.unlock_minutes = 5  # type: ignore[misc]
+
+
+async def test_event_throttling(
+    env, hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Event and log once per (ip, rule) per hour; the counter always counts."""
+    caplog.set_level(logging.WARNING)
+    events = async_capture_events(hass, EVENT_BLOCKED)
+    for _ in range(2):
+        resp = await env.get("/api/hafw_test", headers=_xff(FOREIGN))
+        assert resp.status == 403
+    await hass.async_block_till_done()
+    assert len(events) == 1
+    assert hass.data[DOMAIN].stats.count == 2
+    assert sum("Blocked country request" in r.message for r in caplog.records) == 1
+
+    # Shift the clock seen by the hook (a freezer tick would also fire HA's
+    # own hour-long timers, e.g. the http config auto-revert).
+    later = dt_util.utcnow() + timedelta(hours=1, seconds=1)
+    with patch("custom_components.ha_firewall.hook.dt_util.utcnow", return_value=later):
+        await env.get("/api/hafw_test", headers=_xff(FOREIGN))
+    await hass.async_block_till_done()
+    assert len(events) == 2
+    assert hass.data[DOMAIN].stats.count == 3
+
+
+def test_blockstats_record_and_cap() -> None:
+    """record() throttles per key and caps the map at 10,000 keys."""
+    stats = BlockStats()
+    calls = []
+    stats.listeners.append(lambda: calls.append(1))
+    now = datetime(2026, 1, 1, 12, tzinfo=UTC)
+    assert stats.record("1.1.1.1", "US", "country", "/a", now) is True
+    assert stats.record("1.1.1.1", "US", "country", "/b", now) is False
+    assert stats.record("1.1.1.1", "US", "login", "/b", now) is True
+    assert stats.count == 3
+    assert stats.last_path == "/b"
+    assert stats.last_rule == "login"
+    assert len(calls) == 3
+    assert stats.record(
+        "1.1.1.1", "US", "country", "/a", now + timedelta(hours=1)
+    ) is True
+
+    stats = BlockStats()
+    for i in range(10_001):
+        stats.record(f"10.{i // 65536}.{(i // 256) % 256}.{i % 256}", None, "login", "/", now)
+    assert len(stats.last_logged) == 10_000
+    assert ("10.0.0.0", "login") not in stats.last_logged
