@@ -13,6 +13,7 @@ from .const import BLOCK_EMIT_LIMIT, BLOCK_EMIT_WINDOW, BLOCK_LOG_INTERVAL
 from .rules import IPNetwork
 
 if TYPE_CHECKING:
+    from .rules import AsnInfo
     from .geoip import GeoIPDatabase
 
 MAX_TRACKED_BLOCKS = 10_000
@@ -25,6 +26,7 @@ class FirewallSettings:
     allowed_countries: frozenset[str]
     trusted: tuple[IPNetwork, ...]
     unlock_minutes: int
+    allowed_asns: frozenset[int] = frozenset()
 
 
 @dataclass
@@ -125,5 +127,7 @@ class FirewallRuntime:
     login_lock: bool = True
     country_filter: bool = True
     geoip: GeoIPDatabase | None = None
+    # Always set by async_setup_entry (one object per process, see __init__).
+    asn_db: GeoIPDatabase[AsnInfo] | None = None
     stats: BlockStats = field(default_factory=BlockStats)
     hook_installed: bool = True

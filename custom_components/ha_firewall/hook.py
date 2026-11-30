@@ -82,6 +82,7 @@ def _build_middleware(hass: HomeAssistant) -> Callable[..., Awaitable[web.Stream
         s = rt.settings
         mgr = hass.data.get(UNLOCK_MANAGER_KEY)
         geoip = rt.geoip
+        asn_db = rt.asn_db
         decision = decide(
             remote=request.remote,
             path=request.path,
@@ -93,6 +94,12 @@ def _build_middleware(hass: HomeAssistant) -> Callable[..., Awaitable[web.Stream
                 geoip.lookup if geoip is not None and geoip.loaded else None
             ),
             allowed_countries=s.allowed_countries,
+            lookup_asn=(
+                asn_db.lookup
+                if asn_db is not None and asn_db.loaded and s.allowed_asns
+                else None
+            ),
+            allowed_asns=s.allowed_asns,
             forwarded_for=(
                 forwarded_for(request)
                 if hdrs.X_FORWARDED_FOR in request.headers

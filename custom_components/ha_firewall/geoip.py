@@ -1,15 +1,18 @@
-"""GeoIP country database (DB-IP Lite, MMDB) with safe download and swap."""
+"""DB-IP Lite databases (country and ASN, MMDB) with safe download and swap."""
 
 from __future__ import annotations
 
+import asyncio
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
+from dataclasses import dataclass
 from datetime import datetime
 import json
 import logging
 import os
-from pathlib import Path
 from ipaddress import IPv4Address, IPv6Address
+from pathlib import Path
+from typing import Any
 import zlib
 
 import aiohttp
@@ -18,7 +21,16 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.util import dt as dt_util
 
-from .const import GEOIP_FILE, GEOIP_META, GEOIP_URL, GEOIP_USER_AGENT
+from .const import (
+    ASN_FILE,
+    ASN_META,
+    ASN_URL,
+    GEOIP_FILE,
+    GEOIP_META,
+    GEOIP_URL,
+    GEOIP_USER_AGENT,
+)
+from .rules import AsnInfo
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -31,6 +43,58 @@ _CHUNK = 65536
 
 class _Rejected(Exception):
     """Candidate database rejected."""
+
+
+def _extract_country(rec: object) -> str | None:
+    """Return the upper-case ISO country code of a record; never raises."""
+    if not isinstance(rec, dict):
+        return None
+    country = rec.get("country")
+    if not isinstance(country, dict):
+        return None
+    code = country.get("iso_code")
+    return code.upper() if isinstance(code, str) else None
+
+
+def _extract_asn(rec: object) -> AsnInfo | None:
+    """Return the AS number and organisation of a record; never raises."""
+    if not isinstance(rec, dict):
+        return None
+    number = rec.get("autonomous_system_number")
+    if type(number) is not int:  # excludes bool
+        return None
+    org = rec.get("autonomous_system_organization")
+    return AsnInfo(number, org if isinstance(org, str) else None)
+
+
+@dataclass(frozen=True, slots=True)
+class DatabaseKind[T]:
+    """What distinguishes one DB-IP Lite database from another."""
+
+    label: str  # for log messages: "GeoIP" (country) / "ASN"
+    file: str  # GEOIP_FILE / ASN_FILE
+    meta: str  # GEOIP_META / ASN_META
+    url: str  # GEOIP_URL / ASN_URL (format year=, month=)
+    type_marker: str  # must occur in database_type.lower()
+    extract: Callable[[object], T | None]  # record -> value; must never raise
+
+
+COUNTRY = DatabaseKind[str](
+    label="GeoIP",
+    file=GEOIP_FILE,
+    meta=GEOIP_META,
+    url=GEOIP_URL,
+    type_marker="country",
+    extract=_extract_country,
+)
+ASN = DatabaseKind[AsnInfo](
+    label="ASN",
+    file=ASN_FILE,
+    meta=ASN_META,
+    url=ASN_URL,
+    type_marker="asn",
+    extract=_extract_asn,
+)
 
 
 def _read_meta(path: Path) -> str | None:
@@ -53,17 +117,14 @@ def _write_meta(path: Path, month: str) -> None:
     os.replace(tmp, path)
 
 
-def _validate(reader: maxminddb.Reader) -> None:
-    """Raise _Rejected unless the reader is a usable country database."""
+def _validate(reader: maxminddb.Reader, kind: DatabaseKind[Any]) -> None:
+    """Raise _Rejected unless the reader is a usable database of this kind."""
     try:
         db_type = reader.metadata().database_type
-        if "country" not in db_type.lower():
+        if kind.type_marker not in db_type.lower():
             raise _Rejected(f"wrong database type {db_type!r}")
         for ip in SENTINEL_IPS:
-            rec = reader.get(ip)
-            if not isinstance(rec, dict) or not isinstance(
-                (rec.get("country") or {}).get("iso_code"), str
-            ):
+            if kind.extract(reader.get(ip)) is None:
                 raise _Rejected(f"sentinel {ip} missing")
     except _Rejected:
         raise
@@ -71,38 +132,40 @@ def _validate(reader: maxminddb.Reader) -> None:
         raise _Rejected(f"unreadable database: {err}") from err
 
 
-def _open_validated(path: Path) -> maxminddb.Reader:
+def _open_validated(path: Path, kind: DatabaseKind[Any]) -> maxminddb.Reader:
     try:
         reader = maxminddb.open_database(str(path), maxminddb.MODE_MEMORY)
     except Exception as err:  # noqa: BLE001
         raise _Rejected(f"cannot open database: {err}") from err
     try:
-        _validate(reader)
+        _validate(reader, kind)
     except _Rejected:
         reader.close()
         raise
     return reader
 
 
-def _load_existing(directory: Path) -> tuple[maxminddb.Reader | None, str | None]:
-    path = directory / GEOIP_FILE
+def _load_existing(
+    directory: Path, kind: DatabaseKind[Any]
+) -> tuple[maxminddb.Reader | None, str | None]:
+    path = directory / kind.file
     if not path.is_file():
         return None, None
     try:
-        reader = _open_validated(path)
+        reader = _open_validated(path, kind)
     except _Rejected as err:
-        _LOGGER.warning("Existing GeoIP database unusable: %s", err)
+        _LOGGER.warning("Existing %s database unusable: %s", kind.label, err)
         return None, None
-    return reader, _read_meta(directory / GEOIP_META)
+    return reader, _read_meta(directory / kind.meta)
 
 
 def _install(
-    directory: Path, data: bytes, month: str
+    directory: Path, data: bytes, month: str, kind: DatabaseKind[Any]
 ) -> tuple[maxminddb.Reader, bool]:
     """Decompress, validate and install a candidate. Returns (reader, meta_ok)."""
     directory.mkdir(parents=True, exist_ok=True)
-    final = directory / GEOIP_FILE
-    tmp = directory / (GEOIP_FILE + ".tmp")
+    final = directory / kind.file
+    tmp = directory / (kind.file + ".tmp")
     try:
         d = zlib.decompressobj(16 + zlib.MAX_WBITS)
         total = 0
@@ -127,7 +190,7 @@ def _install(
             raise _Rejected("gzip stream truncated")
         if d.unused_data or pos < len(data):
             raise _Rejected("trailing data after gzip stream")
-        reader = _open_validated(tmp)
+        reader = _open_validated(tmp, kind)
         try:
             os.replace(tmp, final)
         except BaseException:
@@ -136,24 +199,47 @@ def _install(
     finally:
         tmp.unlink(missing_ok=True)
     try:
-        _write_meta(directory / GEOIP_META, month)
+        _write_meta(directory / kind.meta, month)
     except OSError as err:
-        _LOGGER.warning("Could not write GeoIP meta file: %s", err)
+        _LOGGER.warning("Could not write %s meta file: %s", kind.label, err)
         return reader, False
     return reader, True
 
 
-class GeoIPDatabase:
-    """Country lookup backed by a DB-IP Lite MMDB file."""
+def _close_result(fut: asyncio.Future[tuple[Any, Any]]) -> None:
+    """Close the reader of an executor result nobody awaits any more."""
+    if fut.cancelled() or fut.exception() is not None:
+        return
+    reader = fut.result()[0]
+    if reader is not None:
+        reader.close()
 
-    def __init__(self, hass: HomeAssistant, directory: Path) -> None:
+
+class GeoIPDatabase[T]:
+    """Lookup backed by a DB-IP Lite MMDB file of one kind (country or ASN).
+
+    ``async_load`` and ``async_update`` are serialised per instance by a lock
+    and run as database-owned tasks: cancelling a caller never cancels the
+    work. ``close`` bumps a generation counter; work started before the close
+    neither downloads nor swaps in a reader afterwards.
+    """
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        directory: Path,
+        kind: DatabaseKind[T] = COUNTRY,  # type: ignore[assignment]
+    ) -> None:
         self._hass = hass
         self._dir = directory
+        self._kind = kind
         self._reader: maxminddb.Reader | None = None
         self._month: str | None = None
         self._meta_pending = False
-        self._cache: OrderedDict[str, str | None] = OrderedDict()
+        self._cache: OrderedDict[str, T | None] = OrderedDict()
         self._listeners: list[Callable[[], None]] = []
+        self._lock = asyncio.Lock()
+        self._generation = 0
 
     @property
     def loaded(self) -> bool:
@@ -177,7 +263,7 @@ class GeoIPDatabase:
             try:
                 cb()
             except Exception:  # noqa: BLE001
-                _LOGGER.exception("GeoIP listener failed")
+                _LOGGER.exception("%s listener failed", self._kind.label)
 
     def _swap(self, reader: maxminddb.Reader, month: str | None) -> None:
         old = self._reader
@@ -188,16 +274,60 @@ class GeoIPDatabase:
             old.close()
         self._notify()
 
-    async def async_load(self) -> bool:
-        reader, month = await self._hass.async_add_executor_job(
-            _load_existing, self._dir
+    def _stale(self, gen: int) -> bool:
+        return gen != self._generation
+
+    async def _owned(self, work: Coroutine[Any, Any, bool]) -> bool:
+        """Run work as a database-owned task; the caller only awaits it."""
+        task = self._hass.async_create_background_task(
+            work, f"ha_firewall {self._kind.label} database"
         )
-        if reader is None:
-            return False
-        self._swap(reader, month)
-        return True
+        return await asyncio.shield(task)
+
+    async def _executor[R: tuple[Any, Any]](
+        self, func: Callable[..., R], *args: Any
+    ) -> R:
+        """Run an executor job whose result starts with a reader.
+
+        If this await is cancelled (Home Assistant shutdown), the reader the
+        job eventually returns is closed instead of being stranded.
+        """
+        fut = self._hass.async_add_executor_job(func, *args)
+        try:
+            return await asyncio.shield(fut)
+        except asyncio.CancelledError:
+            fut.add_done_callback(_close_result)
+            raise
+
+    async def async_load(self) -> bool:
+        return await self._owned(self._run_load(self._generation))
+
+    async def _run_load(self, gen: int) -> bool:
+        async with self._lock:
+            if self._stale(gen):
+                return False
+            reader, month = await self._executor(
+                _load_existing, self._dir, self._kind
+            )
+            if reader is None:
+                return False
+            if self._stale(gen):
+                reader.close()
+                return False
+            self._swap(reader, month)
+            return True
 
     async def async_update(self, now: datetime | None = None) -> bool:
+        return await self._owned(self._run_update(self._generation, now))
+
+    async def _run_update(self, gen: int, now: datetime | None) -> bool:
+        async with self._lock:
+            if self._stale(gen):
+                return False
+            return await self._update_locked(gen, now)
+
+    async def _update_locked(self, gen: int, now: datetime | None) -> bool:
+        label = self._kind.label
         now = dt_util.as_utc(now) if now is not None else dt_util.utcnow()
         current = f"{now.year:04d}-{now.month:02d}"
         if self._reader is not None and self._month == current:
@@ -216,28 +346,37 @@ class GeoIPDatabase:
                 # The current month is not published (yet) and the fallback
                 # month is already installed: nothing to download.
                 return False
-            url = GEOIP_URL.format(year=year, month=mon)
+            if self._stale(gen):
+                return False
+            url = self._kind.url.format(year=year, month=mon)
             try:
                 data = await self._fetch(session, url)
             except (aiohttp.ClientError, TimeoutError, _Rejected) as err:
-                _LOGGER.warning("GeoIP download failed: %s", err or type(err).__name__)
+                _LOGGER.warning(
+                    "%s download failed: %s", label, err or type(err).__name__
+                )
                 return False
             if data is not None:
                 month = f"{year:04d}-{mon:02d}"
                 break
         if data is None:
-            _LOGGER.warning("GeoIP database not available for %s", current)
+            _LOGGER.warning("%s database not available for %s", label, current)
             return False
 
+        if self._stale(gen):
+            return False
         try:
-            reader, meta_ok = await self._hass.async_add_executor_job(
-                _install, self._dir, data, month
+            reader, meta_ok = await self._executor(
+                _install, self._dir, data, month, self._kind
             )
         except _Rejected as err:
-            _LOGGER.warning("GeoIP database rejected: %s", err)
+            _LOGGER.warning("%s database rejected: %s", label, err)
             return False
         except OSError as err:
-            _LOGGER.warning("GeoIP database install failed: %s", err)
+            _LOGGER.warning("%s database install failed: %s", label, err)
+            return False
+        if self._stale(gen):
+            reader.close()
             return False
         self._meta_pending = not meta_ok
         self._swap(reader, month)
@@ -267,14 +406,14 @@ class GeoIPDatabase:
             return
         try:
             await self._hass.async_add_executor_job(
-                _write_meta, self._dir / GEOIP_META, month
+                _write_meta, self._dir / self._kind.meta, month
             )
         except OSError as err:
-            _LOGGER.warning("Could not write GeoIP meta file: %s", err)
+            _LOGGER.warning("Could not write %s meta file: %s", self._kind.label, err)
             return
         self._meta_pending = False
 
-    def lookup(self, ip: IPv4Address | IPv6Address) -> str | None:
+    def lookup(self, ip: IPv4Address | IPv6Address) -> T | None:
         reader = self._reader
         if reader is None:
             return None
@@ -284,9 +423,7 @@ class GeoIPDatabase:
             cache.move_to_end(key)
             return cache[key]
         try:
-            rec = reader.get(key)
-            code = (rec or {}).get("country", {}).get("iso_code")
-            result = code.upper() if isinstance(code, str) else None
+            result = self._kind.extract(reader.get(key))
         except (ValueError, AttributeError, TypeError):
             result = None
         cache[key] = result
@@ -295,7 +432,10 @@ class GeoIPDatabase:
         return result
 
     def close(self) -> None:
+        """Drop the reader; in-flight or queued work started before is void."""
+        self._generation += 1
         if self._reader is not None:
             self._reader.close()
             self._reader = None
         self._cache = OrderedDict()
+        self._notify()

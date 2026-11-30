@@ -3,11 +3,15 @@
     "step": {
       "user": {
         "title": "HA Firewall instellen",
-        "description": "Verkeer vanuit lokale, privé- en link-local-netwerken krijgt altijd toegang. Stel in welke landen Home Assistant bereiken mogen, welke extra netwerken vertrouwd worden en hoe lang een nood-release geldig is.",
+        "description": "Verkeer vanuit lokale, privé- en link-local-netwerken krijgt altijd toegang. Stel in welke landen Home Assistant bereiken mogen, welke extra netwerken vertrouwd worden en hoe lang een nood-release geldig is. Je kunt hier optioneel netwerken (AS-nummers, bijvoorbeeld je mobiele provider) opgeven waarvan adressen door het landenfilter mogen komen, ook als hun locatie verkeerd is.",
         "data": {
           "allowed_countries": "Toegestane landen",
+          "allowed_asns": "Netwerken (AS-nummers) die het landenfilter omzeilen",
           "trusted_networks": "Vertrouwde netwerken (IP of CIDR)",
           "unlock_minutes": "Duur nood-release (minuten)"
+        },
+        "data_description": {
+          "allowed_asns": "Bijvoorbeeld AS1136 voor je mobiele provider. Adressen in deze netwerken komen door het landenfilter, ook wanneer hun locatie verkeerd is; de aanmeldpagina blijft voor hen geblokkeerd. Vermijd cloud- en hostingnetwerken."
         }
       },
       "totp": {
@@ -20,6 +24,7 @@
     },
     "error": {
       "invalid_network": "Een van de vertrouwde netwerken is geen geldig IP-adres of CIDR-netwerk.",
+      "invalid_asn": "Een van de AS-nummers is niet geldig. Gebruik een nummer zoals 1136 of AS1136.",
       "no_countries": "Selecteer minstens één toegestaan land.",
       "invalid_code": "Ongeldige code. Probeer het opnieuw."
     },
@@ -41,13 +46,17 @@
         "title": "Instellingen voor HA Firewall",
         "data": {
           "allowed_countries": "Toegestane landen",
+          "allowed_asns": "Netwerken (AS-nummers) die het landenfilter omzeilen",
           "trusted_networks": "Vertrouwde netwerken (IP of CIDR)",
           "unlock_minutes": "Duur nood-release (minuten)"
+        },
+        "data_description": {
+          "allowed_asns": "Bijvoorbeeld AS1136 voor je mobiele provider. Adressen in deze netwerken komen door het landenfilter, ook wanneer hun locatie verkeerd is; de aanmeldpagina blijft voor hen geblokkeerd. Vermijd cloud- en hostingnetwerken."
         }
       },
       "check_connection": {
         "title": "Mijn verbinding controleren",
-        "description": "Wat de firewall ziet en beslist voor de browser die je nu gebruikt. Er wordt niets gewijzigd.\n\n**IP-adres:** `{ip}`\n**Land:** {country} (database: {geoip}; toegestaan: {allowed})\n\nLokaal netwerk: {local}\nVertrouwd netwerk: {trusted}\nTijdelijk ontgrendeld: {unlocked}\n\nLogin-lock aan: {login_lock}\nLandenfilter aan: {country_filter}\n\n**Loginpagina bereikbaar vanaf hier:** {login_result}\n**Rest van Home Assistant bereikbaar vanaf hier:** {access_result}\n\nLand — betekent dat de database dit adres niet kent (bijvoorbeeld Tailscale/CGNAT 100.64.0.0/10 of een VPN- of eigen Docker-subnet). Is dit je eigen netwerk en wordt het geblokkeerd, voeg het dan toe aan de vertrouwde netwerken onder Instellingen. Het IP-adres is het adres dat Home Assistant ziet: achter een reverse proxy of Docker-portmapping kan dat de proxy zijn, niet jij."
+        "description": "Wat de firewall ziet en beslist voor de browser die je nu gebruikt. Er wordt niets gewijzigd.\n\n**IP-adres:** `{ip}`\n**Land:** {country} (database: {geoip}; toegestaan: {allowed})\n**Netwerk:** {asn} (AS-database: {asn_db}; op de AS-allowlist: {asn_allowed})\n\nLokaal netwerk: {local}\nVertrouwd netwerk: {trusted}\nTijdelijk ontgrendeld: {unlocked}\n\nLogin-lock aan: {login_lock}\nLandenfilter aan: {country_filter}\n\n**Loginpagina bereikbaar vanaf hier:** {login_result}\n**Rest van Home Assistant bereikbaar vanaf hier:** {access_result}\n\nLand — betekent dat de database dit adres niet kent (bijvoorbeeld Tailscale/CGNAT 100.64.0.0/10 of een VPN- of eigen Docker-subnet). Is dit je eigen netwerk en wordt het geblokkeerd, voeg het dan toe aan de vertrouwde netwerken onder Instellingen. Het IP-adres is het adres dat Home Assistant ziet: achter een reverse proxy of Docker-portmapping kan dat de proxy zijn, niet jij. Netwerk — betekent dat de AS onbekend is of de AS-database niet geladen is; deze wordt alleen gedownload zolang de AS-allowlist niet leeg is. Zoek het AS-nummer van je provider op met een whois/ASN-lookupdienst terwijl je via die provider verbonden bent."
       },
       "reset_unlock": {
         "title": "Nood-release opnieuw instellen",
@@ -59,6 +68,7 @@
     },
     "error": {
       "invalid_network": "Een van de vertrouwde netwerken is geen geldig IP-adres of CIDR-netwerk.",
+      "invalid_asn": "Een van de AS-nummers is niet geldig. Gebruik een nummer zoals 1136 of AS1136.",
       "no_countries": "Selecteer minstens één toegestaan land.",
       "invalid_code": "Ongeldige code. Probeer het opnieuw."
     }
@@ -90,6 +100,14 @@
     "geoip_unavailable": {
       "title": "Landendatabase van HA Firewall niet beschikbaar",
       "description": "De landendatabase kon niet worden geladen of gedownload. Het landenfilter blokkeert tijdelijk NIETS; de vergrendeling van het aanmeldscherm werkt nog steeds."
+    },
+    "asn_database_unavailable": {
+      "title": "AS-database van HA Firewall niet beschikbaar",
+      "description": "De AS-database (netwerkdatabase) kon niet worden geladen of gedownload. Zolang deze niet beschikbaar is, vrijstelt de AS-allowlist niemand: het landenfilter geldt zoals gebruikelijk voor elk adres."
+    },
+    "hosting_asn_allowed": {
+      "title": "AS-allowlist van HA Firewall bevat hostingnetwerken",
+      "description": "De AS-allowlist bevat cloud- of hostingnetwerken: {asns}. Iedereen die in deze netwerken een server huurt komt door het landenfilter (niet langs de login-lock). Verwijder ze onder Instellingen, tenzij je ze echt nodig hebt. Alleen bekende providers worden herkend; geen waarschuwing betekent niet dat een netwerk veilig is."
     }
   }
 }

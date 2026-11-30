@@ -37,3 +37,35 @@ LIMIT_PER_IP = 5  # per source (IPv4 address or IPv6 /64)
 LIMIT_GLOBAL = 20  # soft: afterwards only sources without failures may try
 LIMIT_GLOBAL_HARD = 60  # hard: absolute cap on wrong codes per window
 LIMIT_WINDOW = timedelta(hours=1)
+CONF_ALLOWED_ASNS = "allowed_asns"
+DEFAULT_ALLOWED_ASNS: list[int] = []
+MIN_ASN = 1
+MAX_ASN = 4_294_967_295
+ASN_FILE = "dbip-asn-lite.mmdb"
+ASN_META = "asn-meta.json"
+ASN_URL = "https://download.db-ip.com/free/dbip-asn-lite-{year:04d}-{month:02d}.mmdb.gz"
+ISSUE_ASN = "asn_database_unavailable"
+ISSUE_HOSTING_ASN = "hosting_asn_allowed"
+# Recognised cloud/hosting networks (numbers verified against DB-IP ASN Lite
+# 2026-11): allowlisting one admits anyone renting a server there. Advisory
+# only (Repairs warning); not exhaustive.
+HOSTING_ASNS: dict[int, str] = {
+    8075: "Microsoft Azure",
+    9009: "M247",
+    12876: "Scaleway",
+    13335: "Cloudflare",
+    14061: "DigitalOcean",
+    14618: "Amazon AWS",
+    15169: "Google",
+    16276: "OVH",
+    16509: "Amazon AWS",
+    20473: "Vultr",
+    24940: "Hetzner",
+    31898: "Oracle Cloud",
+    45102: "Alibaba Cloud",
+    51167: "Contabo",
+    63949: "Akamai Linode",
+    132203: "Tencent Cloud",
+    213230: "Hetzner",
+    396982: "Google Cloud",
+}

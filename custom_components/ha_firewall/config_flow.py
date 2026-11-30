@@ -34,12 +34,14 @@ import probatio
 import pyotp
 
 from .const import (
+    CONF_ALLOWED_ASNS,
     CONF_ALLOWED_COUNTRIES,
     CONF_ENROLLED_COUNTER,
     CONF_TOTP_SECRET,
     CONF_TRUSTED_NETWORKS,
     CONF_UNLOCK_ID,
     CONF_UNLOCK_MINUTES,
+    DEFAULT_ALLOWED_ASNS,
     DEFAULT_ALLOWED_COUNTRIES,
     DEFAULT_TRUSTED_NETWORKS,
     DEFAULT_UNLOCK_MINUTES,
@@ -49,7 +51,15 @@ from .const import (
     UNLOCK_PATH_PREFIX,
 )
 from .hook import forwarded_for
-from .rules import check, clamp_minutes, parse_networks
+from .rules import (
+    AsnInfo,
+    check,
+    clamp_minutes,
+    format_asn,
+    parse_asns,
+    parse_networks,
+    sanitize,
+)
 from .runtime import FirewallRuntime
 from .unlock import (
     UNLOCK_MANAGER_KEY,
@@ -68,6 +78,27 @@ _YES, _NO = "\u2705", "\u274c"
 _BLOCKED = "\u26d4"
 _NONE = "\u2014"
 
+# Characters removed from an AS organisation before it reaches the dry-run
+# page (Markdown safety, after `rules.sanitize`).
+_ASN_MARKDOWN = frozenset("[]()<>`*_\\")
+
+
+def _asn_default(stored: object) -> list[str]:
+    """Render stored AS numbers as form defaults (``AS1136`` strings)."""
+    if not isinstance(stored, (list, tuple)):
+        return []
+    return [format_asn(n) if type(n) is int else str(n) for n in stored]
+
+
+def _asn_text(info: AsnInfo | None) -> str:
+    """Return ``AS1136 KPN B.V.`` for the dry run, Markdown-safe; — unknown."""
+    if info is None:
+        return _NONE
+    org = sanitize(info.organization, 64)
+    if org:
+        org = "".join(ch for ch in org if ch not in _ASN_MARKDOWN).strip()
+    return f"{format_asn(info.number)} {org}" if org else format_asn(info.number)
+
 
 def _settings_schema(defaults: Mapping[str, Any]) -> probatio.Schema:
     """Schema shared by the user and settings steps."""
@@ -85,6 +116,10 @@ def _settings_schema(defaults: Mapping[str, Any]) -> probatio.Schema:
                     mode=SelectSelectorMode.DROPDOWN,
                 )
             ),
+            probatio.Required(
+                CONF_ALLOWED_ASNS,
+                default=_asn_default(defaults.get(CONF_ALLOWED_ASNS, DEFAULT_ALLOWED_ASNS)),
+            ): TextSelector(TextSelectorConfig(multiple=True)),
             probatio.Required(
                 CONF_TRUSTED_NETWORKS,
                 default=list(
@@ -115,12 +150,17 @@ def _validate_settings(
     networks = [
         str(n).strip() for n in user_input.get(CONF_TRUSTED_NETWORKS, []) if str(n).strip()
     ]
+    asns: list[int] = []
     if not countries:
         errors["base"] = "no_countries"
     try:
         parse_networks(networks)
     except ValueError:
         errors["base"] = "invalid_network"
+    try:
+        asns = parse_asns(user_input.get(CONF_ALLOWED_ASNS, []))
+    except ValueError:
+        errors["base"] = "invalid_asn"
     try:
         # The selector limits the UI; clamp for API writes as well.
         minutes = clamp_minutes(
@@ -132,6 +172,7 @@ def _validate_settings(
         CONF_ALLOWED_COUNTRIES: countries,
         CONF_TRUSTED_NETWORKS: networks,
         CONF_UNLOCK_MINUTES: minutes,
+        CONF_ALLOWED_ASNS: asns,
     }
     return cleaned, errors
 
@@ -162,6 +203,9 @@ _CHECK_KEYS = (
     "country",
     "geoip",
     "allowed",
+    "asn",
+    "asn_db",
+    "asn_allowed",
     "local",
     "trusted",
     "unlocked",
@@ -301,6 +345,8 @@ class FirewallOptionsFlow(_TotpStepMixin, OptionsFlow):
         mgr = self.hass.data.get(UNLOCK_MANAGER_KEY)
         geoip = rt.geoip
         loaded = geoip is not None and geoip.loaded
+        asn_db = rt.asn_db
+        asn_loaded = asn_db is not None and asn_db.loaded
         s = rt.settings
         result = check(
             remote=remote,
@@ -311,6 +357,8 @@ class FirewallOptionsFlow(_TotpStepMixin, OptionsFlow):
             lookup_country=geoip.lookup if loaded else None,
             allowed_countries=s.allowed_countries,
             forwarded_for=chain,
+            lookup_asn=asn_db.lookup if asn_loaded else None,
+            allowed_asns=s.allowed_asns,
         )
 
         def mark(value: bool) -> str:
@@ -321,6 +369,9 @@ class FirewallOptionsFlow(_TotpStepMixin, OptionsFlow):
             "country": result.country or _NONE,
             "geoip": (geoip.month if loaded else None) or _NONE,
             "allowed": ", ".join(sorted(s.allowed_countries)) or _NONE,
+            "asn": _asn_text(result.asn),
+            "asn_db": (asn_db.month if asn_loaded else None) or _NONE,
+            "asn_allowed": _NONE if result.asn_allowed is None else mark(result.asn_allowed),
             "local": mark(result.local),
             "trusted": mark(result.trusted),
             "unlocked": mark(result.unlocked),

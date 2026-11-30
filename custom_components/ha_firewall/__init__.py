@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+import contextlib
 from dataclasses import dataclass
 from datetime import timedelta
 import logging
@@ -11,33 +12,48 @@ import time
 from typing import Any
 
 from homeassistant.components.http.ban import KEY_BAN_MANAGER, KEY_LOGIN_THRESHOLD
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import (
+    SIGNAL_CONFIG_ENTRY_CHANGED,
+    ConfigEntry,
+    ConfigEntryChange,
+    ConfigEntryState,
+)
 from homeassistant.const import Platform
-from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers import issue_registry as ir
+from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.helpers import (
+    device_registry as dr,
+    entity_registry as er,
+    issue_registry as ir,
+)
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.event import async_track_time_change, async_track_time_interval
 from homeassistant.util import dt as dt_util
 
 from .const import (
+    CONF_ALLOWED_ASNS,
     CONF_ALLOWED_COUNTRIES,
     CONF_ENROLLED_COUNTER,
     CONF_TOTP_SECRET,
     CONF_TRUSTED_NETWORKS,
     CONF_UNLOCK_ID,
     CONF_UNLOCK_MINUTES,
+    DEFAULT_ALLOWED_ASNS,
     DEFAULT_ALLOWED_COUNTRIES,
     DEFAULT_TRUSTED_NETWORKS,
     DEFAULT_UNLOCK_MINUTES,
     DOMAIN,
     GEOIP_DIR,
+    HOSTING_ASNS,
+    ISSUE_ASN,
     ISSUE_GEOIP,
+    ISSUE_HOSTING_ASN,
     ISSUE_HOOK,
     ISSUE_THRESHOLD,
 )
-from .geoip import GeoIPDatabase
+from .geoip import ASN, COUNTRY, DatabaseKind, GeoIPDatabase
 from .hook import hook_order_ok, install_hook
-from .rules import IPNetwork, clamp_minutes, parse_networks
+from .rules import IPNetwork, clamp_minutes, format_asn, parse_asns, parse_networks
 from .runtime import FirewallRuntime, FirewallSettings
 from .unlock import (
     RECORD_FILE,
@@ -53,6 +69,23 @@ _LOGGER = logging.getLogger(__name__)
 PLATFORMS = [Platform.SWITCH, Platform.SENSOR]
 VIEW_REGISTERED_KEY = "ha_firewall_view_registered"
 GEOIP_UPDATE_INTERVAL = timedelta(hours=24)
+# Process-wide: one GeoIPDatabase per kind (keyed by kind.label), kept across
+# reloads and teardown so database work always serialises on one lock.
+GEOIP_REGISTRY_KEY = "ha_firewall_geoip_databases"
+# Process-wide: remover of the options update listener. Registered once and
+# kept across reloads so options changes always reach the enforcing runtime.
+OPTIONS_LISTENER_KEY = "ha_firewall_options_listener"
+# Process-wide: remover of the ASN swap observer on the registry object. Kept
+# across reloads so a swap in the reload gap still re-evaluates the issues.
+ASN_LISTENER_KEY = "ha_firewall_asn_listener"
+# Process-wide: remover of the owner watch that routes a disable/removal of a
+# not-LOADED entry to the teardown. Pinned HA skips async_unload_entry for a
+# SETUP_ERROR entry and, for an entry already NOT_LOADED (unloaded while
+# enabled), disables it without any config-entry signal. The watch therefore
+# re-checks the owner on config-entry changes, on the device/entity registry
+# `disabled_by` updates the disable performs, and periodically as a fallback.
+ENTRY_CHANGED_KEY = "ha_firewall_entry_changed"
+OWNER_CHECK_INTERVAL = timedelta(minutes=1)
 
 
 @dataclass
@@ -89,6 +122,9 @@ def build_settings(options: Mapping[str, Any]) -> FirewallSettings:
         trusted=tuple(parse_networks(networks)),
         unlock_minutes=clamp_minutes(
             options.get(CONF_UNLOCK_MINUTES, DEFAULT_UNLOCK_MINUTES)
+        ),
+        allowed_asns=frozenset(
+            parse_asns(options.get(CONF_ALLOWED_ASNS, DEFAULT_ALLOWED_ASNS))
         ),
     )
 
@@ -128,7 +164,28 @@ def build_safe_settings(options: Mapping[str, Any]) -> FirewallSettings:
         minutes = clamp_minutes(options.get(CONF_UNLOCK_MINUTES, DEFAULT_UNLOCK_MINUTES))
     except ValueError:
         minutes = DEFAULT_UNLOCK_MINUTES
-    return FirewallSettings(countries, tuple(trusted), minutes)
+    # Dropping an AS only removes an exemption (strict); a bad container
+    # yields no exemptions at all and is never iterated.
+    asns: set[int] = set()
+    raw_asns = options.get(CONF_ALLOWED_ASNS, DEFAULT_ALLOWED_ASNS)
+    if isinstance(raw_asns, (list, tuple)):
+        for value in raw_asns:
+            try:
+                asns.update(parse_asns([value]))
+            except ValueError:
+                continue
+    return FirewallSettings(countries, tuple(trusted), minutes, frozenset(asns))
+
+
+def _settings_from(options: Mapping[str, Any]) -> FirewallSettings:
+    try:
+        return build_settings(options)
+    except ValueError as err:
+        # Never leave HA unprotected because of bad stored options.
+        _LOGGER.error(
+            "HA Firewall: invalid options (%s); enforcing with safe fallbacks", err
+        )
+        return build_safe_settings(options)
 
 
 def device_info(entry: ConfigEntry) -> DeviceInfo:
@@ -142,7 +199,11 @@ def device_info(entry: ConfigEntry) -> DeviceInfo:
 
 @callback
 def _set_issue(
-    hass: HomeAssistant, issue_id: str, active: bool, severity: ir.IssueSeverity
+    hass: HomeAssistant,
+    issue_id: str,
+    active: bool,
+    severity: ir.IssueSeverity,
+    placeholders: dict[str, str] | None = None,
 ) -> None:
     if active:
         ir.async_create_issue(
@@ -152,9 +213,84 @@ def _set_issue(
             is_fixable=False,
             severity=severity,
             translation_key=issue_id,
+            translation_placeholders=placeholders,
         )
     else:
         ir.async_delete_issue(hass, DOMAIN, issue_id)
+
+
+@callback
+def _update_asn_issues(hass: HomeAssistant, rt: FirewallRuntime) -> None:
+    """Re-evaluate the ASN database and hosting-ASN Repairs issues."""
+    asns = rt.settings.allowed_asns
+    db = rt.asn_db
+    _set_issue(
+        hass,
+        ISSUE_ASN,
+        bool(asns) and not (db is not None and db.loaded),
+        ir.IssueSeverity.WARNING,
+    )
+    hosting = sorted(n for n in asns if n in HOSTING_ASNS)
+    _set_issue(
+        hass,
+        ISSUE_HOSTING_ASN,
+        bool(hosting),
+        ir.IssueSeverity.WARNING,
+        {"asns": ", ".join(f"{format_asn(n)} ({HOSTING_ASNS[n]})" for n in hosting)}
+        if hosting
+        else None,
+    )
+
+
+def _registry_db[T](hass: HomeAssistant, kind: DatabaseKind[T]) -> GeoIPDatabase[T]:
+    """Get or create (no I/O) the process-wide database object of a kind."""
+    registry: dict[str, GeoIPDatabase[Any]] = hass.data.setdefault(
+        GEOIP_REGISTRY_KEY, {}
+    )
+    db = registry.get(kind.label)
+    if db is None:
+        db = GeoIPDatabase(hass, Path(hass.config.path(GEOIP_DIR)), kind)
+        registry[kind.label] = db
+    return db
+
+
+def _asn_still_wanted(hass: HomeAssistant) -> bool:
+    """After an await: False (and closed if revoked) unless the list is non-empty."""
+    cur: FirewallRuntime | None = hass.data.get(DOMAIN)
+    if cur is None:
+        return False  # teardown owns closing
+    if not cur.settings.allowed_asns:
+        if cur.asn_db is not None:
+            cur.asn_db.close()
+        _update_asn_issues(hass, cur)
+        return False
+    return True
+
+
+async def _async_sync_asn(hass: HomeAssistant) -> None:
+    """Load and update the ASN database while the allowlist is non-empty.
+
+    Never closes the database because the runtime object changed: the object
+    is shared with any successor runtime (process-wide registry).
+    """
+    rt: FirewallRuntime | None = hass.data.get(DOMAIN)
+    if rt is None or not rt.settings.allowed_asns or rt.asn_db is None:
+        return
+    try:
+        if not rt.asn_db.loaded:
+            await rt.asn_db.async_load()
+            if not _asn_still_wanted(hass):
+                return
+            rt = hass.data[DOMAIN]
+        if rt.asn_db is not None:
+            await rt.asn_db.async_update()
+            if not _asn_still_wanted(hass):
+                return
+    except Exception as err:  # noqa: BLE001 - fail closed, logged once
+        _LOGGER.warning("HA Firewall: ASN database sync failed (%s)", type(err).__name__)
+    cur: FirewallRuntime | None = hass.data.get(DOMAIN)
+    if cur is not None:
+        _update_asn_issues(hass, cur)
 
 
 async def _async_get_manager(
@@ -207,46 +343,128 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     return True
 
 
+@callback
+def _register_process_listeners(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Register the process-lifetime listeners (once; removed at teardown).
+
+    Not tied to async_on_unload, so they keep serving the enforcing runtime
+    across reloads and failed replacement setups.
+    """
+    if OPTIONS_LISTENER_KEY not in hass.data:
+        hass.data[OPTIONS_LISTENER_KEY] = entry.add_update_listener(
+            _async_options_updated
+        )
+
+    if ASN_LISTENER_KEY not in hass.data:
+
+        @callback
+        def _asn_changed() -> None:
+            rt: FirewallRuntime | None = hass.data.get(DOMAIN)
+            if rt is not None:
+                _update_asn_issues(hass, rt)
+
+        hass.data[ASN_LISTENER_KEY] = _registry_db(hass, ASN).async_add_listener(
+            _asn_changed
+        )
+
+    if ENTRY_CHANGED_KEY not in hass.data:
+        owner = entry.entry_id
+
+        @callback
+        def _check_owner(*_args: Any) -> None:
+            """Tear down once the owning entry is removed or disabled and unloaded."""
+            current = hass.config_entries.async_get_entry(owner)
+            if current is not None and not (
+                current.disabled_by is not None
+                and current.state is ConfigEntryState.NOT_LOADED
+            ):
+                return
+            manager = _teardown_shared_state(hass)
+            if manager is not None:
+                hass.async_create_task(
+                    manager.async_retire(), "ha_firewall retire unlock manager"
+                )
+
+        @callback
+        def _entry_changed(change: ConfigEntryChange, changed: ConfigEntry) -> None:
+            if changed.entry_id == owner:
+                _check_owner()
+
+        @callback
+        def _disabled_by_changed(data: Mapping[str, Any]) -> bool:
+            return data.get("action") == "update" and "disabled_by" in data.get(
+                "changes", {}
+            )
+
+        @callback
+        def _registry_changed(_event: Event[Any]) -> None:
+            _check_owner()
+
+        removers = [
+            async_dispatcher_connect(hass, SIGNAL_CONFIG_ENTRY_CHANGED, _entry_changed),
+            hass.bus.async_listen(
+                er.EVENT_ENTITY_REGISTRY_UPDATED,
+                _registry_changed,
+                event_filter=_disabled_by_changed,
+            ),
+            hass.bus.async_listen(
+                dr.EVENT_DEVICE_REGISTRY_UPDATED,
+                _registry_changed,
+                event_filter=_disabled_by_changed,
+            ),
+            async_track_time_interval(
+                hass,
+                _check_owner,
+                OWNER_CHECK_INTERVAL,
+                name="ha_firewall owner check",
+                cancel_on_shutdown=True,
+            ),
+        ]
+
+        @callback
+        def _remove_watch() -> None:
+            for remove in removers:
+                with contextlib.suppress(ValueError):
+                    remove()
+
+        hass.data[ENTRY_CHANGED_KEY] = _remove_watch
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: FirewallConfigEntry) -> bool:
     """Set up HA Firewall from a config entry."""
-    previous: FirewallRuntime | None = hass.data.get(DOMAIN)
-    try:
-        settings = build_settings(entry.options)
-    except ValueError as err:
-        # Never leave HA unprotected because of bad stored options.
-        _LOGGER.error(
-            "HA Firewall: invalid options (%s); enforcing with safe fallbacks", err
-        )
-        settings = build_safe_settings(entry.options)
-    runtime = FirewallRuntime(entry_id=entry.entry_id, settings=settings)
-    if previous is not None:
-        runtime.login_lock = previous.login_lock
-        runtime.country_filter = previous.country_filter
+    # Once per process and before any await, so options changes and ASN swaps
+    # during a reload still reach the old runtime.
+    _register_process_listeners(hass, entry)
 
-    if previous is not None and previous.geoip is not None and previous.geoip.loaded:
-        # Keep the working in-memory reader across a reload; it is only
-        # replaced by a downloaded database that passed validation.
-        geoip = previous.geoip
-    else:
-        geoip = GeoIPDatabase(hass, Path(hass.config.path(GEOIP_DIR)))
+    geoip = _registry_db(hass, COUNTRY)
+    asn_db = _registry_db(hass, ASN)
+    if not geoip.loaded:
         await geoip.async_load()
-    runtime.geoip = geoip
     entry.async_create_background_task(
         hass, geoip.async_update(), "ha_firewall geoip update"
     )
 
     await _async_get_manager(hass, entry)
 
+    # Publication turn: no await from here to `hass.data[DOMAIN] = runtime`,
+    # so options changed while the awaits above ran are not missed.
+    previous: FirewallRuntime | None = hass.data.get(DOMAIN)
+    runtime = FirewallRuntime(
+        entry_id=entry.entry_id,
+        settings=_settings_from(entry.options),
+        geoip=geoip,
+        asn_db=asn_db,
+    )
     restore_stats = True
-    today = dt_util.now().date()
-    if previous is not None and previous.stats.day == today:
-        runtime.stats = previous.stats
-        restore_stats = False
+    if previous is not None:
+        runtime.login_lock = previous.login_lock
+        runtime.country_filter = previous.country_filter
+        if previous.stats.day == dt_util.now().date():
+            runtime.stats = previous.stats
+            restore_stats = False
 
     # Single assignment: enforcement continues with the old runtime until here.
     hass.data[DOMAIN] = runtime
-    if previous is not None and previous.geoip is not None and previous.geoip is not geoip:
-        previous.geoip.close()
     entry.runtime_data = FirewallEntryData(runtime, restore_stats)
 
     if not hass.data.get(VIEW_REGISTERED_KEY):
@@ -270,10 +488,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: FirewallConfigEntry) -> 
     _geoip_changed()
     entry.async_on_unload(geoip.async_add_listener(_geoip_changed))
 
+    _update_asn_issues(hass, runtime)
+    if runtime.settings.allowed_asns:
+        entry.async_create_background_task(
+            hass, _async_sync_asn(hass), "ha_firewall asn sync"
+        )
+    else:
+        asn_db.close()
+
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
     async def _daily_update(_now: Any) -> None:
         await geoip.async_update()
+        await _async_sync_asn(hass)
 
     @callback
     def _midnight(_now: Any) -> None:
@@ -287,12 +514,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: FirewallConfigEntry) -> 
     entry.async_on_unload(
         async_track_time_change(hass, _midnight, hour=0, minute=0, second=0)
     )
-    entry.async_on_unload(entry.add_update_listener(_async_options_updated))
     return True
 
 
 async def _async_options_updated(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Apply changed options in place (no reload)."""
+    """Apply changed options in place (no reload) to the enforcing runtime."""
     rt: FirewallRuntime | None = hass.data.get(DOMAIN)
     if rt is None:
         return
@@ -303,19 +529,72 @@ async def _async_options_updated(hass: HomeAssistant, entry: ConfigEntry) -> Non
             "HA Firewall: invalid options (%s), keeping the previous settings", err
         )
         return
+    # Settings first, synchronously: no await before this assignment.
     rt.settings = settings
+    if not settings.allowed_asns and rt.asn_db is not None:
+        rt.asn_db.close()
+    _update_asn_issues(hass, rt)
+    if settings.allowed_asns:
+        entry.async_create_background_task(
+            hass, _async_sync_asn(hass), "ha_firewall asn sync"
+        )
+
+
+_OWNED_KEYS = (
+    DOMAIN,
+    UNLOCK_MANAGER_KEY,
+    OPTIONS_LISTENER_KEY,
+    ASN_LISTENER_KEY,
+    ENTRY_CHANGED_KEY,
+)
+
+
+@callback
+def _teardown_shared_state(hass: HomeAssistant) -> UnlockManager | None:
+    """Synchronous part of the final teardown; returns the manager to retire.
+
+    Drops every piece of shared state in one event-loop turn, so a successor
+    setup can never be affected by a teardown that is still finishing. A
+    no-op (None) when nothing is owned any more, so repeated calls are safe.
+    """
+    if not any(key in hass.data for key in _OWNED_KEYS):
+        return None
+    for key in (OPTIONS_LISTENER_KEY, ASN_LISTENER_KEY, ENTRY_CHANGED_KEY):
+        remove_listener: Callable[[], None] | None = hass.data.pop(key, None)
+        if remove_listener is not None:
+            with contextlib.suppress(ValueError):
+                remove_listener()
+    rt: FirewallRuntime | None = hass.data.pop(DOMAIN, None)
+    # Close every registered database, also when no runtime was published
+    # (failed first setup); the objects stay in the registry for reuse.
+    databases: dict[int, Any] = {
+        id(db): db for db in hass.data.get(GEOIP_REGISTRY_KEY, {}).values()
+    }
+    if rt is not None:
+        for db in (rt.geoip, rt.asn_db):
+            if db is not None:
+                databases.setdefault(id(db), db)
+    for db in databases.values():
+        db.close()
+    manager: UnlockManager | None = hass.data.pop(UNLOCK_MANAGER_KEY, None)
+    for issue_id in (
+        ISSUE_GEOIP,
+        ISSUE_HOOK,
+        ISSUE_THRESHOLD,
+        ISSUE_ASN,
+        ISSUE_HOSTING_ASN,
+    ):
+        ir.async_delete_issue(hass, DOMAIN, issue_id)
+    return manager
 
 
 async def _async_teardown(hass: HomeAssistant) -> None:
     """Stop enforcing: drop the runtime, the unlock manager and the issues."""
-    rt: FirewallRuntime | None = hass.data.pop(DOMAIN, None)
-    if rt is not None and rt.geoip is not None:
-        rt.geoip.close()
-    manager: UnlockManager | None = hass.data.pop(UNLOCK_MANAGER_KEY, None)
+    manager = _teardown_shared_state(hass)
+    # The only await: retire the manager captured above. Nothing after it
+    # touches shared state.
     if manager is not None:
         await manager.async_retire()
-    for issue_id in (ISSUE_GEOIP, ISSUE_HOOK, ISSUE_THRESHOLD):
-        ir.async_delete_issue(hass, DOMAIN, issue_id)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: FirewallConfigEntry) -> bool:
