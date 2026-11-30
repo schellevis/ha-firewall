@@ -30,7 +30,7 @@ from homeassistant.helpers.restore_state import async_get as async_get_restore
 from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
 import pyotp
-from pytest_homeassistant_custom_component.common import (
+from pytest_homeassistant.common import (
     MockConfigEntry,
     MockUser,
     async_fire_time_changed,
