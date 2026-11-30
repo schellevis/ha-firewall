@@ -472,8 +472,11 @@ unlock after possible exposure. The replay record holds only `sha256(secret)[:16
 - Already-open websockets are not closed when a grant expires or a switch is turned on.
 - A grant is per IP address, not per person: everyone behind the same public
   address (CGNAT, hotel/office Wi-Fi) passes during the grant (review #19).
-- The unlock view answers 200 for the right id and 404 otherwise (review #25); with
-  a 256-bit id this is not a practical oracle.
+- The unlock view answers 200 for the right id and a 404 identical to aiohttp's own
+  (`404: Not Found`) otherwise (review #25); with a 256-bit id this is not a
+  practical oracle. It identifies the client exactly like the firewall
+  (`resolve_client`): an unidentified client gets 404 without any accounting.
+  Bodies are limited to 64 KiB, like HA's own unauthenticated auth views.
 - A pass-through reverse proxy (client `X-Forwarded-For` forwarded unchanged) lets
   a client claim any single address; only the forwarded-chain rule above is
   enforced (review #1).

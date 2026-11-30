@@ -18,7 +18,7 @@ import re
 import time
 from typing import Any, Final
 
-from aiohttp import web
+from aiohttp import hdrs, web
 from homeassistant.components import persistent_notification
 from homeassistant.components.http import HomeAssistantView
 from homeassistant.components.http.ban import (
@@ -36,6 +36,7 @@ from homeassistant.util.json import load_json
 import pyotp
 
 from .const import (
+    DOMAIN,
     EVENT_UNLOCKED,
     LIMIT_GLOBAL,
     LIMIT_GLOBAL_HARD,
@@ -43,7 +44,7 @@ from .const import (
     LIMIT_WINDOW,
     MIN_UNLOCK_MINUTES,
 )
-from .rules import IPAddress, clamp_minutes, parse_ip
+from .rules import IPAddress, clamp_minutes, parse_ip, resolve_client
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -58,6 +59,16 @@ IPV6_SOURCE_PREFIX = 64  # one IPv6 "host" for the limiter
 
 NOTIFICATION_ID_BAN = "ip-ban"
 NOTIFICATION_ID_ATTACK = "ha_firewall_unlock_attack"
+
+# Same limit HA applies to its own unauthenticated auth views.
+UNLOCK_MAX_BODY_SIZE: Final = 64 * 1024
+
+
+def forwarded_for(request: web.Request) -> list[str]:
+    """Return the raw X-Forwarded-For entries of a request (all headers, in order)."""
+    headers = request.headers.getall(hdrs.X_FORWARDED_FOR, ())
+    return [addr for header in headers for addr in header.split(",")]
+
 
 _MISSING: Final = object()
 _SECRET_ID_RE = re.compile(r"[0-9a-f]{16}")
@@ -537,7 +548,8 @@ def _page(body: str, status: int = HTTPStatus.OK) -> web.Response:
 
 
 def _not_found() -> web.Response:
-    return web.Response(status=HTTPStatus.NOT_FOUND, text="Not found")
+    # Byte-identical to aiohttp's own answer for an unknown route.
+    return web.Response(status=HTTPStatus.NOT_FOUND, text="404: Not Found")
 
 
 def _too_many() -> web.Response:
@@ -552,12 +564,17 @@ class UnlockView(HomeAssistantView):
     url = "/api/ha_firewall/unlock/{unlock_id}"
     name = "api:ha_firewall:unlock"
     requires_auth = False
+    max_body_size = UNLOCK_MAX_BODY_SIZE
 
     async def _resolve(
         self, request: web.Request, unlock_id: str
     ) -> tuple[HomeAssistant, UnlockManager, IPAddress] | web.Response:
         hass: HomeAssistant = request.app[KEY_HASS]
-        ip = parse_ip(request.remote)
+        rt = hass.data.get(DOMAIN)
+        trusted = rt.settings.trusted if rt is not None else ()
+        # The identity the firewall itself uses: a mixed forwarded chain is
+        # unidentified, so a local hop is never unlocked, counted or banned.
+        ip = resolve_client(request.remote, forwarded_for(request), trusted)
         if ip is None:
             return _not_found()
         mgr: UnlockManager | None = hass.data.get(UNLOCK_MANAGER_KEY)

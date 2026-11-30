@@ -548,3 +548,14 @@ async def test_global_emission_limit(
     await hass.async_block_till_done()
     assert len(events) == BLOCK_EMIT_LIMIT + 1
     assert any("20 further blocked requests" in r.message for r in caplog.records)
+
+
+async def test_unidentified_client_block_record(env, hass: HomeAssistant) -> None:
+    """A mixed chain is recorded as unidentified, not as the local hop."""
+    events = async_capture_events(hass, EVENT_BLOCKED)
+    resp = await env.get("/auth/providers", headers=_xff(f"{FOREIGN}, 10.0.0.1"))
+    assert resp.status == 403
+    await hass.async_block_till_done()
+    assert len(events) == 1
+    assert events[0].data["ip"] == "unidentified via 10.0.0.1"
+    assert hass.data[DOMAIN].stats.last_ip == "unidentified via 10.0.0.1"
