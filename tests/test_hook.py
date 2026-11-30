@@ -513,7 +513,7 @@ async def test_blocked_path_sanitized(
     for ch in ("\x1b", "\x0b", "\u2028"):
         assert ch not in path
     assert path.startswith("/api/x\\x1b[31m\\x0bFAKE\\u2028LINE")
-    assert len(path) <= 203
+    assert len(path) <= 200
     assert path.endswith("...")
     assert hass.data[DOMAIN].stats.last_path == path
     blocked = [r for r in caplog.records if "Blocked country request" in r.message]

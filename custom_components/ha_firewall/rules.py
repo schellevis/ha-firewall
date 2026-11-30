@@ -106,6 +106,7 @@ def sanitize(value: object, max_len: int = _MAX_SANITIZED) -> str | None:
     text = str(value)
     out: list[str] = []
     length = 0
+    truncated = False
     for ch in text:
         if ch == "\\":
             piece = "\\\\"
@@ -114,10 +115,15 @@ def sanitize(value: object, max_len: int = _MAX_SANITIZED) -> str | None:
         else:
             piece = ch.encode("unicode_escape").decode("ascii")
         if length + len(piece) > max_len:
-            out.append("...")
+            truncated = True
             break
         out.append(piece)
         length += len(piece)
+    if truncated:
+        # Make room for the marker; escapes are dropped whole, never split.
+        while out and length > max_len - 3:
+            length -= len(out.pop())
+        out.append("...")
     return "".join(out)
 
 
