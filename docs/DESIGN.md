@@ -485,3 +485,15 @@ unlock after possible exposure. The replay record holds only `sha256(secret)[:16
   per-IP 429 slightly early (strict direction only).
 - Minor: the Dutch translation says "nood-release-URL"; "noodontgrendel-URL" reads better.
 - The compressed database download is buffered in memory (≤ 64 MiB).
+- Startup window: the HTTP server starts in bootstrap stage 0 (with `frontend`),
+  custom integrations in stage 2. Before `async_setup_entry` runs nothing is
+  enforced; from its first event-loop turn the provisional runtime enforces (see
+  "Configuration lifecycle"). Recovery/safe mode never load the integration.
+- GeoIP download: the final URL must be https; an http intermediate redirect hop
+  followed by an https final hop is not detected (redirects are still followed).
+- Out of scope, recorded from the 2026-11-30 review (functional changes): redacting
+  secret path segments (webhook ids, tokens) from `last_path`/logs/events; a
+  long-term budget for wrong TOTP codes (≈79 %/year at the 60/h hard cap with a
+  leaked URL); rejecting host bits and `/0` in trusted networks; putting the
+  authorization-code exchange on `/auth/token` under the login lock; reporting a
+  failed record write in the TOTP reset flow.
