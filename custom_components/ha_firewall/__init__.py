@@ -438,6 +438,27 @@ async def async_setup_entry(hass: HomeAssistant, entry: FirewallConfigEntry) -> 
 
     geoip = _registry_db(hass, COUNTRY)
     asn_db = _registry_db(hass, ASN)
+
+    # First setup (process start or after a teardown): enforce before the
+    # first await. The login lock needs neither the GeoIP database nor the
+    # unlock manager; the country filter applies once the database is loaded.
+    # If this setup fails later on, the provisional runtime keeps enforcing.
+    if hass.data.get(DOMAIN) is None:
+        hass.data[DOMAIN] = FirewallRuntime(
+            entry_id=entry.entry_id,
+            settings=_settings_from(entry.options),
+            geoip=geoip,
+            asn_db=asn_db,
+            provisional=True,
+        )
+    hook_installed = install_hook(hass)
+    _set_issue(
+        hass,
+        ISSUE_HOOK,
+        not (hook_installed and hook_order_ok(hass)),
+        ir.IssueSeverity.ERROR,
+    )
+
     if not geoip.loaded:
         await geoip.async_load()
     entry.async_create_background_task(
@@ -459,7 +480,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: FirewallConfigEntry) -> 
     if previous is not None:
         runtime.login_lock = previous.login_lock
         runtime.country_filter = previous.country_filter
-        if previous.stats.day == dt_util.now().date():
+        if previous.provisional:
+            # Blocks counted during startup; the sensor still restores (adds)
+            # the count persisted before the restart. Stats of an earlier day
+            # (failed setup retried after midnight: the midnight listener was
+            # never installed) are dropped.
+            if previous.stats.day in (None, dt_util.now().date()):
+                runtime.stats = previous.stats
+        elif previous.stats.day == dt_util.now().date():
             runtime.stats = previous.stats
             restore_stats = False
 
@@ -473,7 +501,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: FirewallConfigEntry) -> 
 
     # Without the hook nothing is enforced: the switches become unavailable.
     # A wrong order is reported too (forwarded requests then fail closed).
-    runtime.hook_installed = install_hook(hass)
+    runtime.hook_installed = hook_installed
     hook_ok = runtime.hook_installed and hook_order_ok(hass)
     _set_issue(hass, ISSUE_HOOK, not hook_ok, ir.IssueSeverity.ERROR)
 

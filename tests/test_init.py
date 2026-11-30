@@ -940,6 +940,189 @@ async def test_disable_stops_enforcement(hass: HomeAssistant, hass_client_no_aut
     assert not hass.data[UNLOCK_MANAGER_KEY].retired
 
 
+async def test_enforces_while_setup_awaits(
+    hass: HomeAssistant, hass_client_no_auth
+) -> None:
+    """The login lock holds from the first event-loop turn of a first setup."""
+    await _setup_http(hass)
+    entry = _make_entry()
+    entry.add_to_hass(hass)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_load(self) -> bool:
+        started.set()
+        await release.wait()
+        return await _REAL_ASYNC_LOAD(self)
+
+    client = await hass_client_no_auth()
+    with patch.object(GeoIPDatabase, "async_load", slow_load):
+        task = hass.async_create_task(hass.config_entries.async_setup(entry.entry_id))
+        try:
+            await started.wait()
+            rt = hass.data[DOMAIN]
+            assert rt.provisional
+            resp = await client.get("/auth/providers", headers=_xff(FOREIGN))
+            assert resp.status == 403
+        finally:
+            release.set()  # never leave the setup task waiting, also in RED
+            setup_ok = await task
+    assert setup_ok
+    await hass.async_block_till_done()
+    assert not hass.data[DOMAIN].provisional
+    assert (await client.get("/auth/providers", headers=_xff(FOREIGN))).status == 403
+
+
+async def test_failed_first_setup_keeps_enforcing(
+    hass: HomeAssistant, hass_client_no_auth
+) -> None:
+    """A first setup that fails after the hook keeps the login lock active."""
+    await _setup_http(hass)
+    entry = _make_entry()
+    entry.add_to_hass(hass)
+    with patch.object(module, "_async_get_manager", side_effect=RuntimeError("boom")):
+        assert not await hass.config_entries.async_setup(entry.entry_id)
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    assert hass.data[DOMAIN].provisional
+    client = await hass_client_no_auth()
+    assert (await client.get("/auth/providers", headers=_xff(FOREIGN))).status == 403
+    assert (await client.get("/auth/providers")).status == 200  # local still works
+
+
+async def test_missing_secret_keeps_enforcing(
+    hass: HomeAssistant, hass_client_no_auth
+) -> None:
+    """A config entry without the TOTP secret fails setup but not enforcement."""
+    await _setup_http(hass)
+    entry = _make_entry()
+    data = dict(entry.data)
+    del data[CONF_TOTP_SECRET]
+    entry = MockConfigEntry(
+        domain=DOMAIN, title="HA Firewall", data=data, options=dict(entry.options)
+    )
+    entry.add_to_hass(hass)
+    assert not await hass.config_entries.async_setup(entry.entry_id)
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    client = await hass_client_no_auth()
+    assert (await client.get("/auth/providers", headers=_xff(FOREIGN))).status == 403
+
+
+async def test_reenable_enforces_while_setup_awaits(
+    hass: HomeAssistant, hass_client_no_auth
+) -> None:
+    """Disable → enable: no allow-all window while the new setup awaits."""
+    entry = await _setup(hass)
+    client = await hass_client_no_auth()
+    await hass.config_entries.async_set_disabled_by(
+        entry.entry_id, ConfigEntryDisabler.USER
+    )
+    await hass.async_block_till_done()
+    assert (await client.get("/auth/providers", headers=_xff(FOREIGN))).status == 200
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_load(self) -> bool:
+        started.set()
+        await release.wait()
+        return await _REAL_ASYNC_LOAD(self)
+
+    with patch.object(GeoIPDatabase, "async_load", slow_load):
+        task = hass.async_create_task(
+            hass.config_entries.async_set_disabled_by(entry.entry_id, None)
+        )
+        try:
+            await started.wait()
+            resp = await client.get("/auth/providers", headers=_xff(FOREIGN))
+            assert resp.status == 403
+        finally:
+            release.set()  # never leave the setup task waiting, also in RED
+            await task
+    await hass.async_block_till_done()
+    assert not hass.data[DOMAIN].provisional
+
+
+async def test_provisional_stats_same_day_carried(
+    hass: HomeAssistant, hass_client_no_auth
+) -> None:
+    """Blocks counted while setup awaits survive the final publication."""
+    await _setup_http(hass)
+    entry = _make_entry()
+    entry.add_to_hass(hass)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_load(self) -> bool:
+        started.set()
+        await release.wait()
+        return await _REAL_ASYNC_LOAD(self)
+
+    client = await hass_client_no_auth()
+    with patch.object(GeoIPDatabase, "async_load", slow_load):
+        task = hass.async_create_task(hass.config_entries.async_setup(entry.entry_id))
+        try:
+            await started.wait()
+            resp = await client.get("/auth/providers", headers=_xff(FOREIGN))
+            assert resp.status == 403
+            provisional_stats = hass.data[DOMAIN].stats
+        finally:
+            release.set()
+            setup_ok = await task
+    assert setup_ok
+    await hass.async_block_till_done()
+    rt = hass.data[DOMAIN]
+    assert rt.stats is provisional_stats
+    assert rt.stats.count >= 1
+    assert entry.runtime_data.restore_stats
+
+
+async def test_provisional_stats_of_earlier_day_dropped(
+    hass: HomeAssistant, freezer
+) -> None:
+    """A failed setup retried after midnight does not carry yesterday's blocks."""
+    await _setup_http(hass)
+    entry = _make_entry()
+    entry.add_to_hass(hass)
+    with patch.object(module, "_async_get_manager", side_effect=RuntimeError("boom")):
+        assert not await hass.config_entries.async_setup(entry.entry_id)
+    provisional = hass.data[DOMAIN]
+    assert provisional.provisional
+    provisional.stats.day = dt_util.now().date()
+    provisional.stats.count = 7
+    # A one-day jump fires HA's 5-minute HTTP config auto-revert (TESTING.md).
+    from homeassistant.components.http.config import DATA_STORE
+
+    if (store := hass.data.get(DATA_STORE)) is not None:
+        store.async_cancel_revert()
+    freezer.tick(timedelta(days=1))
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    rt = hass.data[DOMAIN]
+    assert not rt.provisional
+    assert rt.stats is not provisional.stats
+    assert rt.stats.count == 0
+
+
+async def test_failure_after_publication_keeps_final_runtime(
+    hass: HomeAssistant, hass_client_no_auth
+) -> None:
+    """Regression guard (passes before and after): a failure after the final
+    publication leaves the final runtime enforcing."""
+    await _setup_http(hass)
+    entry = _make_entry()
+    entry.add_to_hass(hass)
+    with patch.object(
+        hass.config_entries,
+        "async_forward_entry_setups",
+        side_effect=RuntimeError("boom"),
+    ):
+        assert not await hass.config_entries.async_setup(entry.entry_id)
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    assert not hass.data[DOMAIN].provisional
+    client = await hass_client_no_auth()
+    assert (await client.get("/auth/providers", headers=_xff(FOREIGN))).status == 403
+
+
 async def test_remove_entry_cleans_up(hass: HomeAssistant, hass_client_no_auth) -> None:
     """Removing the entry removes the runtime and the unlock record."""
     entry = await _setup(hass)
@@ -1160,7 +1343,7 @@ async def test_asn_setup_revocation(hass: HomeAssistant) -> None:
     with _patch_disk(), patch.object(GeoIPDatabase, "async_load", gated_load):
         task = hass.async_create_task(hass.config_entries.async_setup(entry.entry_id))
         await started.wait()
-        assert DOMAIN not in hass.data
+        assert hass.data[DOMAIN].provisional
         _set_options(hass, entry, **{CONF_ALLOWED_ASNS: []})
         release.set()
         assert await task
@@ -1706,7 +1889,7 @@ def _assert_torn_down(hass: HomeAssistant, entry: MockConfigEntry) -> None:
 async def test_failed_first_setup_then_disable_or_remove_closes_registry(
     hass: HomeAssistant, action: str
 ) -> None:
-    """VB5: no runtime was ever published, teardown still closes the registry."""
+    """VB5: a failed first setup keeps the provisional runtime; teardown closes the registry."""
     readers: list[FakeReader] = []
     await _setup_http(hass, threshold=None)
     entry = _make_entry(**{CONF_ALLOWED_ASNS: [1136]})
@@ -1718,7 +1901,7 @@ async def test_failed_first_setup_then_disable_or_remove_closes_registry(
         assert not await hass.config_entries.async_setup(entry.entry_id)
         await _bg(hass)
     assert entry.state is ConfigEntryState.SETUP_ERROR
-    assert DOMAIN not in hass.data
+    assert hass.data[DOMAIN].provisional
     geoip = _registry(hass)[COUNTRY.label]
     asn_db = _registry(hass)[ASN.label]
     assert geoip.loaded

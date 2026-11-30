@@ -247,6 +247,14 @@ allowlisted AS is still blocked).
   rejects the stored options, `build_safe_settings` is used — unusable trusted
   networks are dropped, an unusable country list falls back to the default, an
   unusable duration to 60 minutes — and the hook is still installed.
+- **Provisional runtime.** A first setup (no runtime in `hass.data`) publishes a
+  provisional `FirewallRuntime` (settings from the stored options, switches on,
+  GeoIP not yet loaded) and installs the hook *before its first await*. The login
+  lock therefore holds while the GeoIP database and the unlock manager load, and
+  keeps holding if the setup then fails (`SETUP_ERROR`). The final runtime replaces
+  it in the publication turn and takes over its stats; the sensor still adds the
+  persisted count. A reload is unchanged (the old runtime enforces until the
+  publication turn); a teardown still removes the runtime (disable = allow).
 - `unlock_minutes` is clamped to 5–1440 server-side (flow, setup, grant time;
   review #15); the selector only limits the UI.
 - `async_migrate_entry` accepts version 1 and refuses newer versions (downgrade).
