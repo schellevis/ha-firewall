@@ -2,21 +2,26 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+import dataclasses
 from datetime import timedelta
 from ipaddress import ip_address
 import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from homeassistant.config_entries import SOURCE_USER
 from multidict import CIMultiDict
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.helpers.http import current_request
 from homeassistant.util import dt as dt_util
 import pyotp
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 import pytest
 
 from custom_components.ha_firewall.const import (
+    CONF_ALLOWED_ASNS,
     CONF_ALLOWED_COUNTRIES,
     CONF_TOTP_SECRET,
     CONF_TRUSTED_NETWORKS,
@@ -24,6 +29,7 @@ from custom_components.ha_firewall.const import (
     CONF_UNLOCK_MINUTES,
     DOMAIN,
 )
+from custom_components.ha_firewall.rules import AsnInfo
 from custom_components.ha_firewall.unlock import UNLOCK_MANAGER_KEY, verify_totp
 
 SECRET = pyotp.random_base32()
@@ -71,6 +77,7 @@ async def test_user_step_defaults(hass: HomeAssistant) -> None:
         CONF_ALLOWED_COUNTRIES: ["NL"],
         CONF_TRUSTED_NETWORKS: [],
         CONF_UNLOCK_MINUTES: 60,
+        CONF_ALLOWED_ASNS: [],
     }
 
 
@@ -138,11 +145,27 @@ async def test_full_flow_creates_entry(hass: HomeAssistant) -> None:
         CONF_ALLOWED_COUNTRIES: ["NL", "DE"],
         CONF_TRUSTED_NETWORKS: ["192.0.2.0/24"],
         CONF_UNLOCK_MINUTES: 30,
+        CONF_ALLOWED_ASNS: [],
     }
     await hass.async_block_till_done()
     rt = hass.data[DOMAIN]
     assert rt.settings.allowed_countries == frozenset({"NL", "DE"})
     assert hass.data[UNLOCK_MANAGER_KEY].id_matches(result["data"][CONF_UNLOCK_ID])
+
+
+async def test_user_step_stores_allowed_asns(hass: HomeAssistant) -> None:
+    """The initial user step accepts and stores AS numbers too."""
+    first, result = await _to_totp(
+        hass, {**USER_INPUT, CONF_ALLOWED_ASNS: ["AS1136", "33915"]}
+    )
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "totp"
+    secret = result["description_placeholders"]["secret"]
+    result = await hass.config_entries.flow.async_configure(
+        first["flow_id"], {"code": pyotp.TOTP(secret).now()}
+    )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert result["options"][CONF_ALLOWED_ASNS] == [1136, 33915]
 
 
 async def test_single_instance(hass: HomeAssistant) -> None:
@@ -163,7 +186,9 @@ async def test_single_instance(hass: HomeAssistant) -> None:
 # --- options flow ---------------------------------------------------------
 
 
-async def _entry(hass: HomeAssistant) -> MockConfigEntry:
+async def _entry(
+    hass: HomeAssistant, extra_options: dict[str, object] | None = None
+) -> MockConfigEntry:
     entry = MockConfigEntry(
         domain=DOMAIN,
         title="HA Firewall",
@@ -172,6 +197,7 @@ async def _entry(hass: HomeAssistant) -> MockConfigEntry:
             CONF_ALLOWED_COUNTRIES: ["NL"],
             CONF_TRUSTED_NETWORKS: [],
             CONF_UNLOCK_MINUTES: 60,
+            **(extra_options or {}),
         },
     )
     entry.add_to_hass(hass)
@@ -213,6 +239,7 @@ async def test_options_settings_in_place(hass: HomeAssistant) -> None:
         CONF_ALLOWED_COUNTRIES: ["NL", "DE"],
         CONF_TRUSTED_NETWORKS: ["192.0.2.0/24"],
         CONF_UNLOCK_MINUTES: 30,
+        CONF_ALLOWED_ASNS: [],
     }
     assert hass.data[DOMAIN] is rt
     assert rt.settings.allowed_countries == frozenset({"NL", "DE"})
@@ -234,6 +261,63 @@ async def test_options_settings_errors(hass: HomeAssistant) -> None:
     assert result["type"] is FlowResultType.FORM
     assert result["errors"] == {"base": "invalid_network"}
     assert entry.options[CONF_ALLOWED_COUNTRIES] == ["NL"]
+
+
+async def _open_settings(hass: HomeAssistant, entry: MockConfigEntry):
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    return await hass.config_entries.options.async_configure(
+        result["flow_id"], {"next_step_id": "settings"}
+    )
+
+
+async def test_settings_saves_allowed_asns(hass: HomeAssistant) -> None:
+    """Valid AS numbers (with duplicates and blanks) are saved as ints."""
+    entry = await _entry(hass)
+    result = await _open_settings(hass, entry)
+    with patch.object(hass.config_entries, "async_reload", AsyncMock()) as reload:
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"],
+            {**USER_INPUT, CONF_ALLOWED_ASNS: ["AS1136", "33915", "", "as1136"]},
+        )
+        await hass.async_block_till_done()
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    reload.assert_not_called()
+    assert entry.options[CONF_ALLOWED_ASNS] == [1136, 33915]
+
+
+async def test_settings_invalid_asn(hass: HomeAssistant) -> None:
+    """An invalid AS number shows invalid_asn and saves nothing."""
+    entry = await _entry(hass)
+    result = await _open_settings(hass, entry)
+    with patch.object(hass.config_entries, "async_reload", AsyncMock()) as reload:
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"], {**USER_INPUT, CONF_ALLOWED_ASNS: ["1_136"]}
+        )
+        await hass.async_block_till_done()
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "settings"
+    assert result["errors"] == {"base": "invalid_asn"}
+    reload.assert_not_called()
+    assert CONF_ALLOWED_ASNS not in entry.options
+    assert entry.options[CONF_ALLOWED_COUNTRIES] == ["NL"]
+
+
+async def test_settings_defaults_render_stored_asns(hass: HomeAssistant) -> None:
+    """A stored int AS number renders in the form as AS… text."""
+    entry = await _entry(hass, {CONF_ALLOWED_ASNS: [1136]})
+    result = await _open_settings(hass, entry)
+    assert result["type"] is FlowResultType.FORM
+    defaults = {str(k): k.default() for k in result["data_schema"].schema}
+    assert defaults[CONF_ALLOWED_ASNS] == ["AS1136"]
+
+
+async def test_settings_defaults_tolerate_non_int_stored(hass: HomeAssistant) -> None:
+    """A non-int stored entry is shown as-is instead of raising."""
+    entry = await _entry(hass, {CONF_ALLOWED_ASNS: ["junk"]})
+    result = await _open_settings(hass, entry)
+    assert result["type"] is FlowResultType.FORM
+    defaults = {str(k): k.default() for k in result["data_schema"].schema}
+    assert defaults[CONF_ALLOWED_ASNS] == ["junk"]
 
 
 async def test_options_reset_unlock(hass: HomeAssistant) -> None:
@@ -291,6 +375,55 @@ class _FakeGeoIP:
 
     def lookup(self, ip):
         return self.mapping.get(str(ip))
+
+
+class _FakeAsnDB:
+    """Duck-typed ASN database (same surface as GeoIPDatabase[AsnInfo])."""
+
+    def __init__(
+        self,
+        mapping: dict[str, AsnInfo],
+        loaded: bool = True,
+        month: str | None = "2026-11",
+    ) -> None:
+        self.loaded = loaded
+        self.month = month
+        self.mapping = mapping
+
+    def lookup(self, ip):
+        return self.mapping.get(str(ip))
+
+    def close(self) -> None:
+        self.loaded = False
+
+    def async_add_listener(self, _cb: Callable[[], None]) -> Callable[[], None]:
+        return lambda: None
+
+    async def async_load(self) -> bool:
+        self.loaded = True
+        return True
+
+    async def async_update(self, _now: object = None) -> bool:
+        return False
+
+
+def _allow_asns(hass: HomeAssistant, asns: frozenset[int]) -> None:
+    rt = hass.data[DOMAIN]
+    rt.settings = dataclasses.replace(rt.settings, allowed_asns=asns)
+
+
+async def _check_placeholders(
+    hass: HomeAssistant, entry: MockConfigEntry, remote: str
+) -> dict[str, str]:
+    """Open the dry run for a client with the given remote address."""
+    token = current_request.set(SimpleNamespace(remote=remote, headers=CIMultiDict()))
+    try:
+        result = await _open_check(hass, entry)
+    finally:
+        current_request.reset(token)
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "check_connection"
+    return result["description_placeholders"]
 
 
 async def _open_check(hass: HomeAssistant, entry: MockConfigEntry):
@@ -476,4 +609,68 @@ async def test_check_connection_private_hop(hass: HomeAssistant) -> None:
     assert ph["ip"] == "—"
     assert ph["local"] == "❌"
     assert ph["login_result"] == "⛔"
+    assert ph["access_result"] == "⛔"
+
+
+# --- options: check connection, AS allowlist ------------------------------
+
+
+async def test_check_connection_asn_allowed(hass: HomeAssistant) -> None:
+    """A loaded ASN db fills the network placeholders; markdown is removed."""
+    entry = await _entry(hass)
+    rt = hass.data[DOMAIN]
+    rt.geoip = _FakeGeoIP({"203.0.113.5": "US"})
+    rt.asn_db = _FakeAsnDB({"203.0.113.5": AsnInfo(1136, "KPN [B.V.](x)*")})
+    _allow_asns(hass, frozenset({1136}))
+    ph = await _check_placeholders(hass, entry, "203.0.113.5")
+    assert ph["asn"] == "AS1136 KPN B.V.x"
+    assert ph["asn_db"] == "2026-11"
+    assert ph["asn_allowed"] == "✅"
+    # The AS exemption applies to the access check, never to the login lock.
+    assert ph["login_result"] == "⛔"
+    assert ph["access_result"] == "✅"
+
+
+async def test_check_connection_asn_not_allowed(hass: HomeAssistant) -> None:
+    """A known AS that is not allowlisted shows ❌ and no exemption."""
+    entry = await _entry(hass)
+    rt = hass.data[DOMAIN]
+    rt.geoip = _FakeGeoIP({"203.0.113.5": "US"})
+    rt.asn_db = _FakeAsnDB({"203.0.113.5": AsnInfo(1136, "KPN B.V.")})
+    ph = await _check_placeholders(hass, entry, "203.0.113.5")
+    assert ph["asn"] == "AS1136 KPN B.V."
+    assert ph["asn_db"] == "2026-11"
+    assert ph["asn_allowed"] == "❌"
+    assert ph["login_result"] == "⛔"
+    assert ph["access_result"] == "⛔"
+
+
+@pytest.mark.parametrize("loaded", [None, False])
+async def test_check_connection_without_asn_db(
+    hass: HomeAssistant, loaded: None | bool
+) -> None:
+    """Without a loaded ASN db all three network placeholders are —."""
+    entry = await _entry(hass)
+    rt = hass.data[DOMAIN]
+    rt.geoip = _FakeGeoIP({"203.0.113.5": "US"})
+    rt.asn_db = None if loaded is None else _FakeAsnDB({}, loaded=False)
+    _allow_asns(hass, frozenset({1136}))
+    ph = await _check_placeholders(hass, entry, "203.0.113.5")
+    assert ph["asn"] == "—"
+    assert ph["asn_db"] == "—"
+    assert ph["asn_allowed"] == "—"
+    assert ph["access_result"] == "⛔"
+
+
+async def test_check_connection_asn_address_unknown(hass: HomeAssistant) -> None:
+    """An address missing from the ASN db shows — but the month is shown."""
+    entry = await _entry(hass)
+    rt = hass.data[DOMAIN]
+    rt.geoip = _FakeGeoIP({"203.0.113.5": "US"})
+    rt.asn_db = _FakeAsnDB({})
+    _allow_asns(hass, frozenset({1136}))
+    ph = await _check_placeholders(hass, entry, "203.0.113.5")
+    assert ph["asn"] == "—"
+    assert ph["asn_db"] == "2026-11"
+    assert ph["asn_allowed"] == "—"
     assert ph["access_result"] == "⛔"

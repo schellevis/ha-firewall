@@ -3,11 +3,15 @@
     "step": {
       "user": {
         "title": "Set up HA Firewall",
-        "description": "Traffic from local, private and link-local networks always passes. Configure which countries may reach Home Assistant, which extra networks to trust, and how long an emergency unlock lasts.",
+        "description": "Traffic from local, private and link-local networks always passes. Configure which countries may reach Home Assistant, which extra networks to trust, and how long an emergency unlock lasts. Optionally list networks (AS numbers, for example your mobile carrier) whose addresses may pass the country filter even when their location is wrong.",
         "data": {
           "allowed_countries": "Allowed countries",
+          "allowed_asns": "Networks (AS numbers) that bypass the country filter",
           "trusted_networks": "Trusted networks (IP or CIDR)",
           "unlock_minutes": "Emergency unlock duration (minutes)"
+        },
+        "data_description": {
+          "allowed_asns": "For example AS1136 for your mobile carrier. Addresses in these networks pass the country filter even when their location is wrong; the login page stays blocked for them. Avoid cloud and hosting networks."
         }
       },
       "totp": {
@@ -20,6 +24,7 @@
     },
     "error": {
       "invalid_network": "One of the trusted networks is not a valid IP address or CIDR network.",
+      "invalid_asn": "One of the AS numbers is not valid. Use a number such as 1136 or AS1136.",
       "no_countries": "Select at least one allowed country.",
       "invalid_code": "Invalid code. Try again."
     },
@@ -41,13 +46,17 @@
         "title": "HA Firewall settings",
         "data": {
           "allowed_countries": "Allowed countries",
+          "allowed_asns": "Networks (AS numbers) that bypass the country filter",
           "trusted_networks": "Trusted networks (IP or CIDR)",
           "unlock_minutes": "Emergency unlock duration (minutes)"
+        },
+        "data_description": {
+          "allowed_asns": "For example AS1136 for your mobile carrier. Addresses in these networks pass the country filter even when their location is wrong; the login page stays blocked for them. Avoid cloud and hosting networks."
         }
       },
       "check_connection": {
         "title": "Check my connection",
-        "description": "What the firewall sees and decides for the browser you are using now. Nothing is changed.\n\n**IP address:** `{ip}`\n**Country:** {country} (database: {geoip}; allowed: {allowed})\n\nLocal network: {local}\nTrusted network: {trusted}\nTemporarily unlocked: {unlocked}\n\nLogin lock on: {login_lock}\nCountry filter on: {country_filter}\n\n**Login page reachable from here:** {login_result}\n**Rest of Home Assistant reachable from here:** {access_result}\n\nCountry — means the database does not know this address (for example Tailscale/CGNAT 100.64.0.0/10 or a VPN or custom Docker subnet). If this is your own network and it is blocked, add it to the trusted networks under Settings. The IP address is the one Home Assistant sees: behind a reverse proxy or Docker port mapping that may be the proxy, not you."
+        "description": "What the firewall sees and decides for the browser you are using now. Nothing is changed.\n\n**IP address:** `{ip}`\n**Country:** {country} (database: {geoip}; allowed: {allowed})\n**Network:** {asn} (AS database: {asn_db}; on the AS allowlist: {asn_allowed})\n\nLocal network: {local}\nTrusted network: {trusted}\nTemporarily unlocked: {unlocked}\n\nLogin lock on: {login_lock}\nCountry filter on: {country_filter}\n\n**Login page reachable from here:** {login_result}\n**Rest of Home Assistant reachable from here:** {access_result}\n\nCountry — means the database does not know this address (for example Tailscale/CGNAT 100.64.0.0/10 or a VPN or custom Docker subnet). If this is your own network and it is blocked, add it to the trusted networks under Settings. The IP address is the one Home Assistant sees: behind a reverse proxy or Docker port mapping that may be the proxy, not you. Network — means the AS is unknown or the AS database is not loaded; it is only downloaded while the AS allowlist is not empty. To find your carrier's AS number, look up your public address with a whois/ASN lookup service while connected through that carrier."
       },
       "reset_unlock": {
         "title": "Reset emergency unlock",
@@ -59,6 +68,7 @@
     },
     "error": {
       "invalid_network": "One of the trusted networks is not a valid IP address or CIDR network.",
+      "invalid_asn": "One of the AS numbers is not valid. Use a number such as 1136 or AS1136.",
       "no_countries": "Select at least one allowed country.",
       "invalid_code": "Invalid code. Try again."
     }
@@ -90,6 +100,14 @@
     "geoip_unavailable": {
       "title": "HA Firewall country database unavailable",
       "description": "The country database could not be loaded or downloaded. The country filter is temporarily NOT blocking anything; the login lock still works."
+    },
+    "asn_database_unavailable": {
+      "title": "HA Firewall AS database unavailable",
+      "description": "The AS (network) database could not be loaded or downloaded. Until it is available, the AS allowlist exempts nobody: the country filter applies to every address as usual."
+    },
+    "hosting_asn_allowed": {
+      "title": "HA Firewall AS allowlist contains hosting networks",
+      "description": "The AS allowlist contains cloud or hosting networks: {asns}. Anyone who rents a server in these networks passes the country filter (not the login lock). Remove them under Settings unless you really need them. Only well-known providers are recognised; no warning does not mean a network is safe."
     }
   }
 }

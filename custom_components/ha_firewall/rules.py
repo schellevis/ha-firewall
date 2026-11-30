@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
@@ -19,7 +20,9 @@ from homeassistant.util.network import is_local
 from .const import (
     LOGIN_PATH_PREFIXES,
     LOGIN_PATHS_EXACT,
+    MAX_ASN,
     MAX_UNLOCK_MINUTES,
+    MIN_ASN,
     MIN_UNLOCK_MINUTES,
     UNLOCK_PATH_PREFIX,
 )
@@ -132,6 +135,66 @@ def parse_networks(values: Iterable[str]) -> list[IPNetwork]:
     return [ip_network(value, strict=False) for value in values]
 
 
+_ASN_RE = re.compile(r"(?:[Aa][Ss])?[0-9]{1,10}", re.ASCII)
+
+
+@dataclass(frozen=True, slots=True)
+class AsnInfo:
+    """AS number and organisation of an address (from the ASN database)."""
+
+    number: int
+    organization: str | None
+
+
+def parse_asn(value: object) -> int:
+    """Parse one AS number; raises ValueError when invalid or out of range.
+
+    A string must match ``_ASN_RE`` in full after ``strip``. An int is
+    accepted only when ``type(value) is int``. An empty string raises;
+    ``parse_asns`` skips empty strings before calling this.
+    """
+    if type(value) is int:
+        number = value
+    elif isinstance(value, str):
+        text = value.strip()
+        if _ASN_RE.fullmatch(text) is None:
+            raise ValueError(f"invalid ASN {value!r}")
+        if text[:1] in "Aa":
+            text = text[2:]
+        number = int(text)
+    else:
+        raise ValueError(f"invalid ASN {value!r}")
+    if number < MIN_ASN or number > MAX_ASN:
+        raise ValueError(f"invalid ASN {value!r}")
+    return number
+
+
+def parse_asns(values: object) -> list[int]:
+    """Parse a list or tuple of AS numbers, de-duplicated in first-seen order.
+
+    Any other container raises ValueError and is not iterated. Strings that
+    are empty after strip are skipped; every other entry goes through
+    ``parse_asn`` (the first invalid entry raises).
+    """
+    if not isinstance(values, (list, tuple)):
+        raise ValueError(f"invalid ASN list {values!r}")
+    result: list[int] = []
+    seen: set[int] = set()
+    for value in values:
+        if isinstance(value, str) and not value.strip():
+            continue
+        number = parse_asn(value)
+        if number not in seen:
+            seen.add(number)
+            result.append(number)
+    return result
+
+
+def format_asn(number: int) -> str:
+    """Return the canonical ``AS1136`` form of an AS number."""
+    return f"AS{number}"
+
+
 def is_login_path(path: str) -> bool:
     """Return True if the path is a login path."""
     return path in LOGIN_PATHS_EXACT or path.startswith(LOGIN_PATH_PREFIXES)
@@ -153,8 +216,14 @@ def decide(
     lookup_country: Callable[[IPAddress], str | None] | None,
     allowed_countries: frozenset[str],
     forwarded_for: Sequence[str] = (),
+    lookup_asn: Callable[[IPAddress], AsnInfo | None] | None = None,
+    allowed_asns: frozenset[int] = frozenset(),
 ) -> Decision:
-    """Decide whether a request is allowed (rows 2-7 of the decision order)."""
+    """Decide whether a request is allowed (rows 2-7 of the decision order).
+
+    An address the country filter would block is allowed when its AS number
+    is on ``allowed_asns``. That lookup runs only in the would-block case.
+    """
     ip = resolve_client(remote, forwarded_for, trusted)
     if ip is not None and _is_trusted(ip, trusted):
         return Decision(True)
@@ -168,6 +237,14 @@ def decide(
         country = lookup_country(ip) if ip is not None else None
         country = country.upper() if country else None
         if country is None or country not in allowed_countries:
+            if (
+                ip is not None
+                and allowed_asns
+                and lookup_asn is not None
+                and (asn := lookup_asn(ip)) is not None
+                and asn.number in allowed_asns
+            ):
+                return Decision(True, None, country)
             return Decision(False, Rule.COUNTRY, country)
         return Decision(True, None, country)
     return Decision(True)
@@ -189,6 +266,8 @@ class Check:
     country: str | None
     login: Decision
     access: Decision
+    asn: AsnInfo | None
+    asn_allowed: bool | None
 
 
 def check(
@@ -201,6 +280,8 @@ def check(
     lookup_country: Callable[[IPAddress], str | None] | None,
     allowed_countries: frozenset[str],
     forwarded_for: Sequence[str] = (),
+    lookup_asn: Callable[[IPAddress], AsnInfo | None] | None = None,
+    allowed_asns: frozenset[int] = frozenset(),
 ) -> Check:
     """Evaluate a client with the real `decide` for a login and an ordinary path."""
     ip = resolve_client(remote, forwarded_for, trusted)
@@ -220,8 +301,11 @@ def check(
             lookup_country=lookup_country,
             allowed_countries=allowed_countries,
             forwarded_for=forwarded_for,
+            lookup_asn=lookup_asn,
+            allowed_asns=allowed_asns,
         )
 
+    asn = lookup_asn(ip) if ip is not None and lookup_asn is not None else None
     return Check(
         ip=ip,
         local=ip is not None and is_local(ip),
@@ -230,4 +314,6 @@ def check(
         country=country,
         login=run(_CHECK_LOGIN_PATH),
         access=run(_CHECK_ACCESS_PATH),
+        asn=asn,
+        asn_allowed=None if asn is None else asn.number in allowed_asns,
     )

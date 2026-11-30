@@ -5,12 +5,16 @@ from ipaddress import ip_address
 import pytest
 
 from custom_components.ha_firewall.rules import (
+    AsnInfo,
     Decision,
     Rule,
     check,
     decide,
+    format_asn,
     is_login_path,
     is_unlock_path,
+    parse_asn,
+    parse_asns,
     parse_ip,
     parse_networks,
     resolve_client,
@@ -336,3 +340,213 @@ def test_sanitize_bounded() -> None:
     out = sanitize("\r" * 5000)
     assert out is not None and len(out) <= 203
     assert "\r" not in out
+
+
+# --- ASN parsing -------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("1136", 1136),
+        ("AS1136", 1136),
+        (" as1136 ", 1136),
+        ("aS1136", 1136),
+        (1136, 1136),
+        ("4294967295", 4294967295),
+    ],
+)
+def test_parse_asn_accept(value, expected) -> None:
+    assert parse_asn(value) == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "AS",
+        "0",
+        "4294967296",
+        "-1",
+        "+1136",
+        "1_136",
+        "１１３６",
+        "AS 1136",
+        "AS1136x",
+        "1.5",
+        "ASX",
+        1136.0,
+        True,
+        None,
+        "",
+    ],
+)
+def test_parse_asn_reject(value) -> None:
+    with pytest.raises(ValueError):
+        parse_asn(value)
+
+
+@pytest.mark.parametrize("values", ["1136", {"1136": 1}, {1136}, None])
+def test_parse_asns_rejects_container(values) -> None:
+    with pytest.raises(ValueError):
+        parse_asns(values)
+
+
+def test_parse_asns_skips_blanks_and_deduplicates() -> None:
+    assert parse_asns(["AS1136", "", "  ", "33915", "as1136"]) == [1136, 33915]
+
+
+@pytest.mark.parametrize("values", [[], ()])
+def test_parse_asns_empty(values) -> None:
+    assert parse_asns(values) == []
+
+
+def test_format_asn() -> None:
+    assert format_asn(1136) == "AS1136"
+
+
+# --- ASN allowlist inside the country filter ---------------------------------
+
+_ASN_COUNTRY = {"203.0.113.5": "US", "203.0.113.9": None}
+_ASN_INFO = AsnInfo(1136, "KPN B.V.")
+
+
+def _asn_decide(
+    remote,
+    path="/",
+    *,
+    allowed_asns=frozenset({1136}),
+    login_lock=True,
+    country_filter=True,
+    allowed=frozenset({"NL"}),
+    forwarded_for=(),
+    use_country=True,
+    use_asn=True,
+    countries=None,
+):
+    """Run decide with the spec's recording ASN lookup."""
+    calls: list[str] = []
+
+    def lookup_asn(ip):
+        calls.append(str(ip))
+        if str(ip) in {"203.0.113.5", "203.0.113.9"}:
+            return _ASN_INFO
+        return None
+
+    lookup_country = None
+    if use_country:
+        table = _ASN_COUNTRY if countries is None else countries
+
+        def lookup_country(ip, table=table):
+            return table.get(str(ip))
+
+    decision = decide(
+        remote=remote,
+        path=path,
+        trusted=[],
+        is_unlocked=lambda _ip: False,
+        login_lock=login_lock,
+        country_filter=country_filter,
+        lookup_country=lookup_country,
+        allowed_countries=allowed,
+        forwarded_for=forwarded_for,
+        lookup_asn=lookup_asn if use_asn else None,
+        allowed_asns=allowed_asns,
+    )
+    return decision, calls
+
+
+def test_decide_allowlisted_foreign_allowed() -> None:
+    decision, calls = _asn_decide("203.0.113.5")
+    assert decision == Decision(True, None, "US")
+    assert calls == ["203.0.113.5"]
+
+
+def test_decide_not_allowlisted_blocked() -> None:
+    decision, calls = _asn_decide("203.0.113.5", allowed_asns=frozenset({33915}))
+    assert decision == Decision(False, Rule.COUNTRY, "US")
+    assert calls == ["203.0.113.5"]
+
+
+def test_decide_unknown_country_allowlisted() -> None:
+    decision, calls = _asn_decide("203.0.113.9")
+    assert decision == Decision(True, None, None)
+    assert calls == ["203.0.113.9"]
+
+
+def test_decide_allowlisted_login_still_locked() -> None:
+    decision, calls = _asn_decide("203.0.113.5", "/auth/login_flow", login_lock=True)
+    assert decision == Decision(False, Rule.LOGIN)
+    assert calls == []
+
+
+def test_decide_unidentified_client_not_exempt() -> None:
+    decision, calls = _asn_decide(
+        "10.0.0.1", forwarded_for=["8.8.8.8", "10.0.0.1"]
+    )
+    assert decision == Decision(False, Rule.COUNTRY, None)
+    assert calls == []
+
+
+def test_decide_no_asn_lookup_blocked() -> None:
+    decision, _calls = _asn_decide("203.0.113.5", use_asn=False)
+    assert decision == Decision(False, Rule.COUNTRY, "US")
+
+
+def test_decide_empty_allowlist_does_not_look_up() -> None:
+    decision, calls = _asn_decide("203.0.113.5", allowed_asns=frozenset())
+    assert decision == Decision(False, Rule.COUNTRY, "US")
+    assert calls == []
+
+
+def test_decide_allowed_country_does_not_look_up() -> None:
+    decision, calls = _asn_decide(
+        "203.0.113.5", countries={"203.0.113.5": "NL"}
+    )
+    assert decision == Decision(True, None, "NL")
+    assert calls == []
+
+
+def test_decide_no_country_database_allows() -> None:
+    decision, calls = _asn_decide("203.0.113.5", use_country=False)
+    assert decision == Decision(True)
+    assert calls == []
+
+
+def _asn_check(remote, *, allowed_asns=frozenset({1136}), lookup_returns=True):
+    def lookup_country(ip):
+        return _ASN_COUNTRY.get(str(ip))
+
+    def lookup_asn(_ip):
+        return _ASN_INFO if lookup_returns else None
+
+    return check(
+        remote=remote,
+        trusted=[],
+        is_unlocked=lambda _ip: False,
+        login_lock=True,
+        country_filter=True,
+        lookup_country=lookup_country,
+        allowed_countries=frozenset({"NL"}),
+        lookup_asn=lookup_asn,
+        allowed_asns=allowed_asns,
+    )
+
+
+def test_check_asn_allowlisted() -> None:
+    result = _asn_check("203.0.113.5")
+    assert result.asn == _ASN_INFO
+    assert result.asn_allowed is True
+    assert result.access.allowed is True
+
+
+def test_check_asn_not_allowlisted() -> None:
+    result = _asn_check("203.0.113.5", allowed_asns=frozenset({33915}))
+    assert result.asn == _ASN_INFO
+    assert result.asn_allowed is False
+    assert result.access == Decision(False, Rule.COUNTRY, "US")
+
+
+def test_check_asn_unknown() -> None:
+    result = _asn_check("203.0.113.5", lookup_returns=False)
+    assert result.asn is None
+    assert result.asn_allowed is None

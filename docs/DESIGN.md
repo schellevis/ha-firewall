@@ -128,7 +128,7 @@ First match wins (`rules.decide`, plus row 1 in the middleware):
 3. Unlock path `/api/ha_firewall/unlock/…` → allow (handled by the unlock view).
 4. IP has an unexpired unlock grant → allow.
 5. Login lock on and login path → 403.
-6. Country filter on, database loaded, country not allowed or unknown → 403.
+6. Country filter on, database loaded, country not allowed or unknown → 403, unless the client is identified and its AS number (ASN database loaded) is on the AS allowlist → allow.
 7. Otherwise allow.
 
 IPv4-mapped IPv6 addresses are normalised for policy. A missing/unparseable remote
@@ -146,7 +146,7 @@ client via the proxy yields an all-local chain), and a private address never
 legitimately appears to the right of an outside one. Basing "local" on the
 transport peer instead is not an option: behind a proxy the peer is always the
 (local) proxy. Not fixable here: a pass-through proxy lets the client send a
-*single* private or allowed-country address (documented in the README).
+*single* private, allowed-country or allowlisted-AS address (documented in the README).
 
 **Exceptions in `decide`** (review #21) are not caught: aiohttp answers 500 and
 the handler is never reached, i.e. the hook fails closed.
@@ -155,6 +155,14 @@ the handler is never reached, i.e. the hook fails closed.
 country rule is skipped (with a Repairs issue). The login lock still works, so
 nobody can log in from outside, while the user's own app does not get locked out on
 mobile data because of a broken download.
+
+**Fail-closed AS exemption**: an address the country filter would block is allowed
+only when the client is identified, the AS allowlist is non-empty, an ASN lookup is
+available and the looked-up number is on the allowlist. If the ASN database is not
+loaded nothing is exempted (the country filter behaves as before). The ASN lookup runs
+only in that would-block case, so it never affects allowed countries or an empty
+allowlist, and never the login lock (row 5 precedes row 6, so a login path from an
+allowlisted AS is still blocked).
 
 ## TOTP unlock
 
@@ -242,34 +250,174 @@ mobile data because of a broken download.
 - `async_migrate_entry` accepts version 1 and refuses newer versions (downgrade).
   A missing `enrolled_counter` falls back to the current time step, so only codes
   newer than setup are accepted (review #23).
-- **GeoIP across reloads** (review #9): a database that is loaded in memory is
-  reused by the new runtime instead of being re-read from disk, so a deleted or
-  damaged file cannot switch the country filter off on reload; only a validated
-  download replaces it.
-- **Reload gap**: on unload the last runtime stays in `hass.data`, so the firewall
-  keeps enforcing while a reload is in progress. It is only removed when the entry
-  is **disabled** (`entry.disabled_by` is set before unload) or **removed**.
+- **One database object per kind per process** (registry; review #9 generalised):
+  both `GeoIPDatabase` objects (country and ASN) live in a process-wide registry
+  `hass.data[ha_firewall_geoip_databases]` keyed by kind. `async_setup_entry`
+  gets-or-creates each (creation does no I/O) and attaches it to the runtime as
+  `rt.geoip` / `rt.asn_db`; it never creates a second object of a kind while one
+  exists — not on reload, not after teardown (disable/remove) → setup. Teardown
+  `close()`s the objects but leaves them in the registry, so any still-running
+  database-owned work and any later work serialise on the same per-instance lock and
+  can never write the same destination, temp or meta file concurrently. A loaded
+  database is therefore reused by the successor runtime instead of being re-read from
+  disk, so a deleted or damaged file cannot switch the country filter off on reload;
+  only a validated download replaces it.
+- **Settings published before any await** (R5/R7.3): `_async_options_updated` assigns
+  `rt.settings = build_settings(entry.options)` as its first action, with **no `await`
+  between reading the options and publishing** (and closes the ASN reader synchronously
+  if the new list is empty); setup likewise builds the settings it publishes from
+  `entry.options` re-read **in the same event-loop turn as `hass.data[DOMAIN] =
+  runtime`** (after its last preceding await), so no options change between building
+  and publishing is missed. Invalid options keep the previous settings.
+- **Options listener tied to the enforcing runtime, not to one setup** (R7.7): the
+  options update listener is registered once per ownership lifetime, at the start of
+  `async_setup_entry` (before any await) when `ha_firewall_options_listener` is
+  absent, on the entry of that setup. An ordinary reload leaves it in place. Final
+  teardown removes it, and the next setup registers it again on that setup's entry.
+  Because HA keeps `entry.update_listeners` across an ordinary reload, an options
+  change during a reload — while the old runtime still enforces, or after a failed
+  replacement setup — is applied immediately to whichever runtime `hass.data[DOMAIN]`
+  holds.
+- **ASN observer tied to the registry object, not to one setup**: one swap/close
+  listener is registered on the process-wide ASN database once per ownership
+  lifetime, at the start of `async_setup_entry` (before any await) when
+  `ha_firewall_asn_listener` is absent. An ordinary reload leaves it in place. Final
+  teardown removes it, and the next setup registers a fresh listener on that same
+  registry object. The listener does not store an entry id; on notification, when a
+  runtime is in `hass.data`, it re-evaluates the ASN issues against that runtime,
+  including a swap that finishes during a reload or after a failed replacement
+  setup. The country database listener stays entry-scoped (`entry.async_on_unload`).
+- **Database-owned, race-safe work** (R7.5/R7.6): `GeoIPDatabase` serialises
+  `async_load`/`async_update` per instance under an `asyncio.Lock`, and the work runs
+  as a database-owned background task awaited through `asyncio.shield`, so cancelling
+  a caller (HA cancelling entry tasks on unload) never cancels the work, never
+  releases the lock while an executor job is still writing, and never strands an
+  opened reader. Each call captures a generation at call time and re-checks it after
+  acquiring the lock, before every HTTP attempt (including the previous-month
+  fallback) and after the executor job. An update also re-checks after the download
+  and before submitting the install. A changed generation returns at each of those
+  checks that runs before a fetch or before an install is submitted, so work that
+  has not started — including a call still queued on the lock — neither fetches nor
+  installs. The checks do not cancel a fetch already in progress or an install
+  callback already handed to the executor. That callback can still `os.replace` the
+  database file and write the month metadata. After any executor job already
+  submitted, a changed generation closes the reader the job returned and does not
+  swap that reader in. `close()` bumps the generation, drops the reader and clears
+  the cache.
+- **ASN load follows the allowlist; sync re-checks the current runtime** (R7.2/R7.4):
+  the ASN reader is loaded only while `allowed_asns` is non-empty; the sync task reads
+  the **current** runtime after every await, closes the reader only when the current
+  list is empty, and never closes it merely because the runtime object changed (the
+  object is shared with the successor runtime). An exception caught by the sync
+  task is logged as one warning naming the exception type and does not itself
+  close the reader. A reader that is already loaded stays loaded.
+  `asn_database_unavailable` is raised only while the allowlist is non-empty and
+  the reader is not loaded, so a failure before any reader is loaded exempts
+  nobody.
+- **Hosting-ASN advisory** (R9): when `allowed_asns` contains a number from the
+  built-in `HOSTING_ASNS` table a `hosting_asn_allowed` Repairs warning lists the
+  matches (`AS16509 (Amazon AWS), AS24940 (Hetzner)`, sorted by number and `", "`
+  joined), re-evaluated at setup and on every options change. It is advisory only:
+  saving such an option is not refused, the table lists recognised providers only, and
+  the absence of a warning says nothing about whether a network hosts third parties.
+- **Reload gap**: unloading an enabled entry leaves the last runtime in `hass.data`,
+  so the firewall keeps enforcing during a reload and after that unload, including
+  while the entry stays enabled and `NOT_LOADED`. The runtime is removed by the
+  direct teardown paths or by the owner watch, below.
+- **Final teardown is synchronous** (`_teardown_shared_state`): one event-loop turn
+  removes the options listener, the ASN observer and the owner watch, drops the
+  runtime, closes every database in `hass.data[ha_firewall_geoip_databases]` (also
+  when no runtime was published; the objects stay registered and `close()` bumps the
+  generation), drops the unlock manager, and deletes the Repairs issues
+  `geoip_unavailable`, `hook_failed`, `login_attempts_threshold_disabled`,
+  `asn_database_unavailable` and `hosting_asn_allowed`. A later call is a no-op once
+  the runtime, the unlock manager and those three listeners are gone. The only
+  deferred step is retiring the manager that call returned. That retirement does not
+  touch shared state, so a successor setup keeps its own runtime, manager, listeners
+  and issues.
+- **Direct teardown paths, separate from the owner watch**: `async_unload_entry`
+  runs this teardown only after `async_unload_platforms` succeeds and `disabled_by`
+  is set, then awaits retirement of the manager the synchronous step returned.
+  Pinned Home Assistant 2026.10.4 has already set `UNLOAD_IN_PROGRESS` before it
+  calls `async_unload_entry`, and it sets `NOT_LOADED` only after that call returns
+  successfully. If the platform unload fails, or the entry is not disabled, this
+  hook leaves the runtime in place. `async_remove_entry` runs the same teardown
+  directly and awaits the same retirement, then deletes the unlock record. Neither
+  hook uses the owner-watch predicate.
+- **Owner watch**: one registration per ownership lifetime, together with the other
+  two listeners above, when `ha_firewall_entry_changed` is absent at the start of
+  `async_setup_entry` (before any await). It stores the entry id of that setup;
+  its remover is `hass.data[ha_firewall_entry_changed]`. An ordinary reload leaves
+  it in place. Final teardown removes the key, and the next setup registers a fresh
+  watch that stores the entry id of the entry that setup is loading. The watch runs
+  the synchronous teardown when the stored entry is gone, or when `disabled_by` is
+  set and the state is `NOT_LOADED`, and then schedules retirement of the returned
+  manager (it does not await it). Pinned Home Assistant 2026.10.4 does not call
+  `async_unload_entry` for a recoverable state other than `LOADED` or `NOT_LOADED`
+  (`SETUP_ERROR` and `SETUP_RETRY`): it sets `NOT_LOADED` and sends
+  `SIGNAL_CONFIG_ENTRY_CHANGED`, which is how disabling a `SETUP_ERROR` entry
+  reaches this watch. `async_unload` of an entry that is already `NOT_LOADED`
+  returns immediately, with no config-entry signal and without
+  `async_unload_entry`, so disabling an entry that was unloaded while it was still
+  enabled reaches teardown through the registry updates or the one-minute check
+  described next. The watch is woken when `SIGNAL_CONFIG_ENTRY_CHANGED` names the
+  stored entry, when an entity or device registry update has action `update` and
+  `disabled_by` in `changes`, or every minute (`OWNER_CHECK_INTERVAL`, cancelled
+  on shutdown). Those signals only run the predicate above, so an enabled
+  `NOT_LOADED` entry keeps enforcing. When no registry update arrives, the next
+  one-minute check still runs the predicate; until then the old runtime keeps
+  enforcing. The request path does not consult the watch.
 - The blocked-today count lives in runtime stats, is carried over across same-day
   reloads, restored on startup only if `last_reset_date` is today, and flushed on
   `EVENT_HOMEASSISTANT_STOP`. Because HA's restore-state dump may run before that
   flush, the sensor also stores its counters as restore *extra data*.
 
-## GeoIP database
+## GeoIP and ASN databases
 
-DB-IP "IP to Country Lite" (CC BY 4.0, attribution in README), URL
-`https://download.db-ip.com/free/dbip-country-lite-YYYY-MM.mmdb.gz` (falls back to
-the previous month on 404; if that previous month is already installed nothing is
-downloaded, so an unpublished new month does not cause a daily re-download). Downloaded with `User-Agent: Mozilla/5.0` only, checked
-daily, replaced when the month changes. Download and decompression are size-limited
-(64 MiB compressed / 256 MiB decompressed), gzip must reach end-of-stream, and a
-candidate must be a "Country" database answering for the sentinels `1.1.1.1` and
-`8.8.8.8` before it atomically replaces the old one. Lookups are local
-(`maxminddb`, `MODE_MEMORY`, LRU 4096). The only outbound request of the whole
-integration is this monthly download (it reveals HA's own IP to DB-IP, nothing else).
+Two DB-IP Lite MMDB databases share one generic implementation. A
+`geoip.DatabaseKind` parameterises everything that differs between them: the file
+name, the meta-file name, the download URL, the `database_type` marker a candidate
+must contain (lower-cased) and an `extract` callback that maps a record to a value and
+must never raise. `COUNTRY` reads `dbip-country-lite.mmdb` / `meta.json` from
+`https://download.db-ip.com/free/dbip-country-lite-YYYY-MM.mmdb.gz` (marker `country`,
+value = ISO code); `ASN` reads `dbip-asn-lite.mmdb` / `asn-meta.json` from
+`https://download.db-ip.com/free/dbip-asn-lite-YYYY-MM.mmdb.gz` (marker `asn`, value =
+`rules.AsnInfo(number, organization)`). Both kinds share the `ha_firewall/` directory
+and the same download, validation and swap machinery, and never touch each other's
+files or temp files (`<file>.tmp`).
 
-Supply-chain trust (review #22): the checks are structural only. DB-IP publishes
-no checksum or signature for the Lite files and the download uses normal HTTPS CA
-validation (no pinning), so country accuracy depends on DB-IP and the TLS path.
+Both kinds fall back to the previous month on 404 (DB-IP "IP to Country Lite" and
+"IP to ASN Lite", CC BY 4.0, attribution in README); if that previous month is
+already installed nothing is downloaded, so an unpublished new month does not cause
+a daily re-download. Downloaded with `User-Agent: Mozilla/5.0` only, checked daily,
+replaced when the month changes. Download and decompression are size-limited (64 MiB compressed / 256 MiB
+decompressed), gzip must reach end-of-stream with no trailing data, and a candidate
+must carry the kind's `database_type` marker and answer for the sentinels `1.1.1.1`
+and `8.8.8.8` before it atomically replaces the old one. Lookups are local
+(`maxminddb`, `MODE_MEMORY`, LRU 4096). While the AS allowlist is empty the country
+download is the only outbound request of the whole integration (it reveals HA's own IP
+to DB-IP, nothing else); a non-empty AS allowlist adds a second, conditional monthly
+download.
+
+**Structural sentinels**: for both kinds a sentinel is accepted only when
+`kind.extract(reader.get(ip))` is non-`None` — for the ASN kind an
+`autonomous_system_number` that is an `int` (not `bool`). The sentinels check that a
+database answers for known addresses *of the right shape*, deliberately **not** that
+it returns specific AS numbers or countries: an exact-number sentinel would turn an
+upstream renumbering into a permanent fail-closed state.
+
+**ASN loaded only when used**: the ASN reader is loaded and downloaded only while
+`allowed_asns` is non-empty (see "Configuration lifecycle"); when the list is emptied
+the reader is closed and no further download is attempted. The downloaded file stays
+on disk (like the country file); if the list is later re-enabled the stale file on
+disk is used until the next monthly download replaces it. While the list is non-empty
+and the ASN database is not loaded, a `asn_database_unavailable` Repairs issue is
+active (fail-closed: the allowlist then exempts nobody).
+
+Supply-chain trust (review #22): the checks are structural only. DB-IP publishes no
+checksum or signature for either Lite file and the download uses normal HTTPS CA
+validation (no pinning), so country and AS classification depend on DB-IP and the TLS
+path.
 
 ## Version pitfalls (HA 2026.10.4)
 

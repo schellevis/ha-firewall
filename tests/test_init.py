@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from datetime import timedelta
 from ipaddress import ip_address
 import json
@@ -39,22 +40,38 @@ from pytest_homeassistant_custom_component.common import (
 )
 import pytest
 
+from custom_components import ha_firewall as module
+from custom_components.ha_firewall import (
+    GEOIP_REGISTRY_KEY,
+    OPTIONS_LISTENER_KEY,
+    build_safe_settings,
+    build_settings,
+)
 from custom_components.ha_firewall.const import (
+    CONF_ALLOWED_ASNS,
     CONF_ALLOWED_COUNTRIES,
     CONF_TOTP_SECRET,
     CONF_TRUSTED_NETWORKS,
     CONF_UNLOCK_ID,
     CONF_UNLOCK_MINUTES,
     DOMAIN,
+    GEOIP_URL,
+    ISSUE_ASN,
     ISSUE_GEOIP,
     ISSUE_HOOK,
+    ISSUE_HOSTING_ASN,
     ISSUE_THRESHOLD,
 )
+from custom_components.ha_firewall.geoip import ASN, COUNTRY, GeoIPDatabase
 from custom_components.ha_firewall.unlock import (
     UNLOCK_MANAGER_KEY,
     UnlockResult,
     secret_id,
 )
+
+# Captured at import time, before the autouse fixture patches the class.
+_REAL_ASYNC_UPDATE = GeoIPDatabase.async_update
+_REAL_ASYNC_LOAD = GeoIPDatabase.async_load
 
 SECRET = pyotp.random_base32()
 UID = "unlock-id-for-tests-0123456789abcdefghijklmnop"
@@ -157,6 +174,8 @@ async def _setup(
 def _fake_geoip(hass: HomeAssistant) -> FakeGeoIP:
     fake = FakeGeoIP({FOREIGN: "US", FOREIGN_NL: "NL"})
     hass.data[DOMAIN].geoip = fake
+    # One object per kind per process: a reload reuses the registry object.
+    hass.data[GEOIP_REGISTRY_KEY][COUNTRY.label] = fake
     return fake
 
 
@@ -939,3 +958,999 @@ async def test_remove_entry_cleans_up(hass: HomeAssistant, hass_client_no_auth) 
     assert UNLOCK_MANAGER_KEY not in hass.data
     assert not record.exists()
     assert (await client.get("/api/hafw_test", headers=_xff(FOREIGN))).status == 200
+
+
+# --- ASN allowlist: lifecycle, registry, issues ---------------------------------
+
+ASN_RECORDS = {
+    FOREIGN: {"autonomous_system_number": 1136, "autonomous_system_organization": "KPN B.V."},
+}
+
+
+class FakeReader:
+    """Duck-typed maxminddb reader (``get`` by address string, ``close``)."""
+
+    def __init__(self, records: dict[str, dict]) -> None:
+        self.records = records
+        self.closed = False
+
+    def get(self, ip: str):
+        return self.records.get(ip)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _patch_disk(readers: list[FakeReader] | None = None, *, country: bool = False):
+    """Make ``async_load`` find an ASN (and optionally a country) file on disk."""
+
+    def load_existing(directory, kind):
+        if kind is ASN or (country and kind is COUNTRY):
+            reader = FakeReader(
+                ASN_RECORDS if kind is ASN else {FOREIGN: {"country": {"iso_code": "US"}}}
+            )
+            if readers is not None:
+                readers.append(reader)
+            return reader, "2026-11"
+        return None, None
+
+    return patch("custom_components.ha_firewall.geoip._load_existing", load_existing)
+
+
+@contextlib.contextmanager
+def _autospec_update():
+    """Record ``self`` of every async_update (restores the real one first,
+    because autospec cannot wrap the autouse class-level AsyncMock)."""
+    with (
+        patch.object(GeoIPDatabase, "async_update", _REAL_ASYNC_UPDATE),
+        patch.object(
+            GeoIPDatabase, "async_update", autospec=True, return_value=False
+        ) as update,
+    ):
+        yield update
+
+
+def _registry(hass: HomeAssistant) -> dict[str, GeoIPDatabase]:
+    return hass.data[GEOIP_REGISTRY_KEY]
+
+
+async def _fire_daily(hass: HomeAssistant, hours: int = 24) -> None:
+    """Fire the 24 h GeoIP interval without tripping HA's HTTP config revert."""
+    from homeassistant.components.http.config import DATA_STORE
+
+    if (store := hass.data.get(DATA_STORE)) is not None:
+        store.async_cancel_revert()  # unrelated 5-minute trial timer of http
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(hours=hours))
+    await _bg(hass)
+
+
+async def _bg(hass: HomeAssistant) -> None:
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+
+def _set_options(hass: HomeAssistant, entry: MockConfigEntry, **options) -> None:
+    hass.config_entries.async_update_entry(entry, options={**entry.options, **options})
+
+
+async def test_asn_empty_list_never_loaded(hass: HomeAssistant) -> None:
+    """With an empty list the ASN db exists but is never loaded or updated."""
+    with (
+        _autospec_update() as update,
+        patch.object(GeoIPDatabase, "async_load", autospec=True) as load,
+    ):
+        await _setup(hass)
+        await _bg(hass)
+        rt = hass.data[DOMAIN]
+        assert isinstance(rt.asn_db, GeoIPDatabase)
+        assert rt.asn_db is _registry(hass)[ASN.label]
+        assert rt.asn_db.loaded is False
+        assert all(c.args[0] is not rt.asn_db for c in update.call_args_list)
+        assert all(c.args[0] is not rt.asn_db for c in load.call_args_list)
+        assert any(c.args[0] is rt.geoip for c in update.call_args_list)
+    assert _issue(hass, ISSUE_ASN) is None
+
+
+async def test_asn_empty_list_no_download(hass: HomeAssistant, aioclient_mock) -> None:
+    """With the real update and an empty list no ASN URL is requested."""
+    for month in (10, 11):
+        aioclient_mock.get(GEOIP_URL.format(year=2026, month=month), status=404)
+    with patch.object(GeoIPDatabase, "async_update", _REAL_ASYNC_UPDATE):
+        await _setup(hass)
+        await _bg(hass)
+        await _fire_daily(hass, 24)
+    assert not any("asn" in str(url) for _m, url, *_ in aioclient_mock.mock_calls)
+
+
+async def test_asn_nonempty_at_setup_loads(hass: HomeAssistant) -> None:
+    """A non-empty list at setup loads the ASN db in the background."""
+    with _patch_disk():
+        await _setup(hass, **{CONF_ALLOWED_ASNS: [1136]})
+        await _bg(hass)
+    rt = hass.data[DOMAIN]
+    assert rt.settings.allowed_asns == frozenset({1136})
+    assert rt.asn_db.loaded
+    assert rt.asn_db.month == "2026-11"
+    assert _issue(hass, ISSUE_ASN) is None
+
+
+async def test_asn_options_enable_and_disable_in_place(hass: HomeAssistant) -> None:
+    """Empty→non-empty loads without reload; non-empty→empty closes at once."""
+    entry = await _setup(hass)
+    rt = hass.data[DOMAIN]
+    db = rt.asn_db
+    with (
+        _patch_disk(),
+        patch.object(hass.config_entries, "async_reload", AsyncMock()) as reload,
+    ):
+        _set_options(hass, entry, **{CONF_ALLOWED_ASNS: [1136]})
+        await _bg(hass)
+        assert hass.data[DOMAIN] is rt
+        assert rt.asn_db is db
+        assert db.loaded
+
+        _set_options(hass, entry, **{CONF_ALLOWED_ASNS: []})
+        await hass.async_block_till_done()
+        assert db.loaded is False
+        assert rt.settings.allowed_asns == frozenset()
+    reload.assert_not_called()
+
+
+async def test_asn_single_object_across_changes_and_reload(hass: HomeAssistant) -> None:
+    """Exactly one ASN object across quick option changes and a reload."""
+    entry = await _setup(hass)
+    db = hass.data[DOMAIN].asn_db
+    with _patch_disk():
+        _set_options(hass, entry, **{CONF_ALLOWED_ASNS: [1136]})
+        _set_options(hass, entry, **{CONF_ALLOWED_ASNS: [1136, 33915]})
+        await _bg(hass)
+        assert hass.data[DOMAIN].asn_db is db
+        assert db.loaded
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await _bg(hass)
+    assert hass.data[DOMAIN].asn_db is db
+    assert _registry(hass)[ASN.label] is db
+    assert db.loaded
+    assert hass.data[DOMAIN].settings.allowed_asns == frozenset({1136, 33915})
+
+
+async def test_asn_race_revocation_wins(hass: HomeAssistant) -> None:
+    """A suspended load from an earlier enable never outlives a later revocation."""
+    entry = await _setup(hass, **{CONF_TRUSTED_NETWORKS: ["198.51.100.0/24"]})
+    rt = hass.data[DOMAIN]
+    db = rt.asn_db
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def gated_load(self):
+        if self is db:
+            started.set()
+            await release.wait()
+        return await _REAL_ASYNC_LOAD(self)
+
+    with _patch_disk(), patch.object(GeoIPDatabase, "async_load", gated_load):
+        _set_options(hass, entry, **{CONF_ALLOWED_ASNS: [1136]})
+        await started.wait()
+        _set_options(hass, entry, **{CONF_ALLOWED_ASNS: [], CONF_TRUSTED_NETWORKS: []})
+        assert rt.settings.allowed_asns == frozenset()
+        release.set()
+        await _bg(hass)
+
+    assert hass.data[DOMAIN] is rt
+    assert rt.settings == build_settings(entry.options)
+    assert rt.settings.trusted == ()
+    assert rt.settings.allowed_asns == frozenset()
+    assert db.loaded is False
+    assert _issue(hass, ISSUE_ASN) is None
+
+
+async def test_asn_setup_revocation(hass: HomeAssistant) -> None:
+    """Options changed while setup awaits are published; the listener works."""
+    await _setup_http(hass)
+    entry = _make_entry(**{CONF_ALLOWED_ASNS: [1136]})
+    entry.add_to_hass(hass)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def gated_load(self):
+        if self._kind is COUNTRY:
+            started.set()
+            await release.wait()
+        return await _REAL_ASYNC_LOAD(self)
+
+    with _patch_disk(), patch.object(GeoIPDatabase, "async_load", gated_load):
+        task = hass.async_create_task(hass.config_entries.async_setup(entry.entry_id))
+        await started.wait()
+        assert DOMAIN not in hass.data
+        _set_options(hass, entry, **{CONF_ALLOWED_ASNS: []})
+        release.set()
+        assert await task
+        await _bg(hass)
+
+    rt = hass.data[DOMAIN]
+    assert rt.settings.allowed_asns == frozenset()
+    assert rt.asn_db.loaded is False
+    assert _issue(hass, ISSUE_ASN) is None
+    _set_options(hass, entry, **{CONF_ALLOWED_COUNTRIES: ["NL", "DE"]})
+    await hass.async_block_till_done()
+    assert rt.settings.allowed_countries == frozenset({"NL", "DE"})
+    assert len(entry.update_listeners) == 1
+
+
+async def test_asn_reload_revocation(hass: HomeAssistant, hass_client_no_auth) -> None:
+    """Revoking during a reload is enforced at once by the old runtime."""
+    with _patch_disk():
+        entry = await _setup(hass, **{CONF_ALLOWED_ASNS: [1136]})
+        await _bg(hass)
+    _fake_geoip(hass)
+    client = await hass_client_no_auth()
+    assert (await client.get("/api/hafw_test", headers=_xff(FOREIGN))).status == 200
+    old_rt = hass.data[DOMAIN]
+    db = old_rt.asn_db
+    assert db.loaded
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    original = module._async_get_manager
+
+    async def slow_get_manager(hass_, entry_):
+        started.set()
+        await release.wait()
+        return await original(hass_, entry_)
+
+    with patch.object(module, "_async_get_manager", slow_get_manager):
+        task = hass.async_create_task(hass.config_entries.async_reload(entry.entry_id))
+        await started.wait()
+        assert hass.data[DOMAIN] is old_rt
+        _set_options(hass, entry, **{CONF_ALLOWED_ASNS: []})
+        await asyncio.sleep(0)
+        # Before the replacement setup continues: revoked and enforced.
+        assert hass.data[DOMAIN] is old_rt
+        assert old_rt.settings.allowed_asns == frozenset()
+        assert db.loaded is False
+        assert (await client.get("/api/hafw_test", headers=_xff(FOREIGN))).status == 403
+        release.set()
+        assert await task
+    await _bg(hass)
+    new_rt = hass.data[DOMAIN]
+    assert new_rt is not old_rt
+    assert new_rt.settings.allowed_asns == frozenset()
+    assert new_rt.asn_db is db
+    assert db.loaded is False
+    assert (await client.get("/api/hafw_test", headers=_xff(FOREIGN))).status == 403
+
+
+async def test_failed_reload_keeps_listener(hass: HomeAssistant) -> None:
+    """After a failed replacement setup the old runtime still gets options."""
+    entry = await _setup(hass)
+    old_rt = hass.data[DOMAIN]
+    with patch.object(module, "_async_get_manager", side_effect=RuntimeError("boom")):
+        assert not await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    assert hass.data[DOMAIN] is old_rt
+    _set_options(hass, entry, **{CONF_ALLOWED_COUNTRIES: ["NL", "US"]})
+    await hass.async_block_till_done()
+    assert old_rt.settings.allowed_countries == frozenset({"NL", "US"})
+    assert len(entry.update_listeners) == 1
+
+
+ALL_ISSUES = (ISSUE_GEOIP, ISSUE_HOOK, ISSUE_THRESHOLD, ISSUE_ASN, ISSUE_HOSTING_ASN)
+BLOCKED_FOREIGN = "203.0.113.8"  # no country in the fake reader, AS not listed
+
+
+@pytest.mark.parametrize("action", ["disable", "remove"])
+async def test_failed_reload_then_disable_or_remove_tears_down(
+    hass: HomeAssistant, hass_client_no_auth, action: str
+) -> None:
+    """Disable/remove after a failed replacement setup still runs the teardown.
+
+    Pinned HA unloads a SETUP_ERROR entry without calling async_unload_entry.
+    """
+    readers: list[FakeReader] = []
+    with _patch_disk(readers, country=True):
+        # 1136 is a carrier, 16509 a hosting AS (HOSTING_ASNS).
+        entry = await _setup(
+            hass, threshold=None, **{CONF_ALLOWED_ASNS: [1136, 16509]}
+        )
+        await _bg(hass)
+    old_rt = hass.data[DOMAIN]
+    geoip, asn_db = old_rt.geoip, old_rt.asn_db
+    assert geoip.loaded and asn_db.loaded
+    assert _issue(hass, ISSUE_HOSTING_ASN) is not None
+    assert _issue(hass, ISSUE_THRESHOLD) is not None
+    client = await hass_client_no_auth()
+    assert (
+        await client.get("/api/hafw_test", headers=_xff(BLOCKED_FOREIGN))
+    ).status == 403
+
+    with patch.object(module, "_async_get_manager", side_effect=RuntimeError("boom")):
+        assert not await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    assert hass.data[DOMAIN] is old_rt
+    assert (
+        await client.get("/api/hafw_test", headers=_xff(BLOCKED_FOREIGN))
+    ).status == 403
+
+    if action == "disable":
+        await hass.config_entries.async_set_disabled_by(
+            entry.entry_id, ConfigEntryDisabler.USER
+        )
+        assert entry.state is ConfigEntryState.NOT_LOADED
+    else:
+        assert await hass.config_entries.async_remove(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert DOMAIN not in hass.data
+    assert UNLOCK_MANAGER_KEY not in hass.data
+    assert OPTIONS_LISTENER_KEY not in hass.data
+    assert len(entry.update_listeners) == 0
+    assert not geoip.loaded and not asn_db.loaded
+    assert readers and all(r.closed for r in readers)
+    assert geoip._listeners == [] and asn_db._listeners == []
+    for issue_id in ALL_ISSUES:
+        assert _issue(hass, issue_id) is None
+    assert (
+        await client.get("/api/hafw_test", headers=_xff(BLOCKED_FOREIGN))
+    ).status == 200
+
+
+@pytest.mark.parametrize("fail", [False, True])
+async def test_asn_swap_during_reload_gap_clears_issue(
+    hass: HomeAssistant, aioclient_mock, fail: bool
+) -> None:
+    """A database-owned ASN swap in the reload gap re-evaluates the issue at once."""
+    import threading
+
+    from custom_components.ha_firewall.const import ASN_URL
+
+    aioclient_mock.get(ASN_URL.format(year=2026, month=11), content=b"x")
+    install_started = threading.Event()
+    install_release = threading.Event()
+
+    def fake_install(directory, data, month, kind):
+        assert kind is ASN
+        install_started.set()
+        assert install_release.wait(10)
+        return FakeReader(ASN_RECORDS), True
+
+    async def asn_only_update(self, now=None):
+        if self._kind is ASN:
+            return await _REAL_ASYNC_UPDATE(self, now)
+        return False
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    original = module._async_get_manager
+
+    async def gated_get_manager(hass_, entry_):
+        started.set()
+        await release.wait()
+        if fail:
+            raise RuntimeError("boom")
+        return await original(hass_, entry_)
+
+    with (
+        patch.object(GeoIPDatabase, "async_update", asn_only_update),
+        patch("custom_components.ha_firewall.geoip._install", fake_install),
+    ):
+        entry = await _setup(hass, **{CONF_ALLOWED_ASNS: [1136]})
+        old_rt = hass.data[DOMAIN]
+        db = old_rt.asn_db
+        assert await hass.async_add_executor_job(install_started.wait, 10)
+        assert db.loaded is False
+        assert _issue(hass, ISSUE_ASN) is not None
+
+        with patch.object(module, "_async_get_manager", gated_get_manager):
+            task = hass.async_create_task(
+                hass.config_entries.async_reload(entry.entry_id)
+            )
+            await started.wait()
+            assert hass.data[DOMAIN] is old_rt
+            install_release.set()
+            for _ in range(500):
+                if db.loaded:
+                    break
+                # Real-time wait (the loop clock is frozen by the freezer).
+                await hass.async_add_executor_job(time.sleep, 0.01)
+            assert db.loaded
+            # Replacement not yet published: the old runtime's issue is cleared.
+            assert hass.data[DOMAIN] is old_rt
+            assert _issue(hass, ISSUE_ASN) is None
+            release.set()
+            assert await task is (not fail)
+        await _bg(hass)
+
+    if fail:
+        assert entry.state is ConfigEntryState.SETUP_ERROR
+        assert hass.data[DOMAIN] is old_rt
+    else:
+        assert hass.data[DOMAIN] is not old_rt
+        assert hass.data[DOMAIN].asn_db is db
+    assert db.loaded
+    assert _issue(hass, ISSUE_ASN) is None
+    # One process-lifetime ASN observer, never duplicated by reloads.
+    assert len(db._listeners) == 1
+    db.close()
+    assert _issue(hass, ISSUE_ASN) is not None
+
+
+async def test_options_listener_once_per_process(hass: HomeAssistant) -> None:
+    """Reloads never add listeners; disable and remove drop it."""
+    entry = await _setup(hass)
+    for _ in range(3):
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+    assert len(entry.update_listeners) == 1
+
+    await hass.config_entries.async_set_disabled_by(entry.entry_id, ConfigEntryDisabler.USER)
+    await hass.async_block_till_done()
+    assert entry.update_listeners == []
+    assert OPTIONS_LISTENER_KEY not in hass.data
+
+    await hass.config_entries.async_set_disabled_by(entry.entry_id, None)
+    await hass.async_block_till_done()
+    assert len(entry.update_listeners) == 1
+    assert await hass.config_entries.async_remove(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.update_listeners == []
+    assert OPTIONS_LISTENER_KEY not in hass.data
+
+
+async def test_registry_same_objects(hass: HomeAssistant) -> None:
+    """The same country and ASN objects survive a reload and disable→enable."""
+    entry = await _setup(hass)
+    geoip = hass.data[DOMAIN].geoip
+    asn_db = hass.data[DOMAIN].asn_db
+    assert isinstance(geoip, GeoIPDatabase)
+    assert asn_db is not geoip
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert hass.data[DOMAIN].geoip is geoip
+    assert hass.data[DOMAIN].asn_db is asn_db
+
+    await hass.config_entries.async_set_disabled_by(entry.entry_id, ConfigEntryDisabler.USER)
+    await hass.async_block_till_done()
+    assert _registry(hass) == {COUNTRY.label: geoip, ASN.label: asn_db}
+    await hass.config_entries.async_set_disabled_by(entry.entry_id, None)
+    await hass.async_block_till_done()
+    assert hass.data[DOMAIN].geoip is geoip
+    assert hass.data[DOMAIN].asn_db is asn_db
+
+
+async def test_registry_country_reload_during_install(
+    hass: HomeAssistant, aioclient_mock
+) -> None:
+    """A reload during the first country install: one install, loaded afterwards."""
+    import threading
+
+    aioclient_mock.get(GEOIP_URL.format(year=2026, month=11), content=b"x")
+    install_started = threading.Event()
+    install_release = threading.Event()
+    installs: list[str] = []
+
+    def fake_install(directory, data, month, kind):
+        installs.append(kind.label)
+        install_started.set()
+        assert install_release.wait(10)
+        return FakeReader({}), True
+
+    with (
+        patch.object(GeoIPDatabase, "async_update", _REAL_ASYNC_UPDATE),
+        patch("custom_components.ha_firewall.geoip._install", fake_install),
+    ):
+        entry = await _setup(hass)
+        geoip = hass.data[DOMAIN].geoip
+        assert await hass.async_add_executor_job(install_started.wait, 10)
+        task = hass.async_create_task(hass.config_entries.async_reload(entry.entry_id))
+        for _ in range(20):
+            await asyncio.sleep(0)
+        install_release.set()
+        assert await task
+        await _bg(hass)
+    assert installs == ["GeoIP"]
+    assert hass.data[DOMAIN].geoip is geoip
+    assert geoip.loaded
+    assert geoip.month == "2026-11"
+
+
+async def test_daily_update_asn_only_when_listed(hass: HomeAssistant) -> None:
+    """The 24 h update updates the ASN object only while the list is non-empty."""
+    with (
+        _patch_disk(),
+        _autospec_update() as update,
+    ):
+        entry = await _setup(hass, **{CONF_ALLOWED_ASNS: [1136]})
+        await _bg(hass)
+        rt = hass.data[DOMAIN]
+        update.reset_mock()
+        await _fire_daily(hass, 24)
+        selves = [c.args[0] for c in update.call_args_list]
+        assert any(s is rt.asn_db for s in selves)
+        assert any(s is rt.geoip for s in selves)
+        # Awaited, not merely called (a dropped coroutine would not count).
+        awaited = [c.args[0] for c in update.await_args_list]
+        assert any(s is rt.asn_db for s in awaited)
+        assert any(s is rt.geoip for s in awaited)
+        assert update.await_count == update.call_count
+
+        _set_options(hass, entry, **{CONF_ALLOWED_ASNS: []})
+        await _bg(hass)
+        update.reset_mock()
+        await _fire_daily(hass, 48)
+        selves = [c.args[0] for c in update.call_args_list]
+        assert any(s is rt.geoip for s in selves)
+        assert all(s is not rt.asn_db for s in selves)
+        awaited = [c.args[0] for c in update.await_args_list]
+        assert any(s is rt.geoip for s in awaited)
+        assert all(s is not rt.asn_db for s in awaited)
+        assert update.await_count == update.call_count
+
+
+async def test_teardown_closes_both(hass: HomeAssistant) -> None:
+    """Disable and remove close both database objects (they stay registered)."""
+    readers: list[FakeReader] = []
+    with _patch_disk(readers, country=True):
+        entry = await _setup(hass, **{CONF_ALLOWED_ASNS: [1136]})
+        await _bg(hass)
+        rt = hass.data[DOMAIN]
+        geoip, asn_db = rt.geoip, rt.asn_db
+        assert geoip.loaded and asn_db.loaded
+
+        await hass.config_entries.async_set_disabled_by(
+            entry.entry_id, ConfigEntryDisabler.USER
+        )
+        await hass.async_block_till_done()
+        assert not geoip.loaded and not asn_db.loaded
+        assert all(r.closed for r in readers)
+
+        await hass.config_entries.async_set_disabled_by(entry.entry_id, None)
+        await _bg(hass)
+        assert geoip.loaded and asn_db.loaded
+        assert await hass.config_entries.async_remove(entry.entry_id)
+        await hass.async_block_till_done()
+    assert not geoip.loaded and not asn_db.loaded
+    assert all(r.closed for r in readers)
+    assert _issue(hass, ISSUE_ASN) is None
+    assert _issue(hass, ISSUE_HOSTING_ASN) is None
+
+
+async def test_stale_daily_sync_keeps_successor_reader(hass: HomeAssistant) -> None:
+    """An old sync suspended across a reload does not close the shared reader."""
+    with _patch_disk():
+        entry = await _setup(hass, **{CONF_ALLOWED_ASNS: [1136]})
+        await _bg(hass)
+    old_rt = hass.data[DOMAIN]
+    db = old_rt.asn_db
+    assert db.loaded
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = 0
+
+    async def gated_update(self, now=None):
+        nonlocal calls
+        if self is db:
+            calls += 1
+            if calls == 1:
+                started.set()
+                await release.wait()
+        return False
+
+    with _patch_disk(), patch.object(GeoIPDatabase, "async_update", gated_update):
+        stale = hass.async_create_background_task(
+            module._async_sync_asn(hass), "stale daily sync"
+        )
+        await started.wait()
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+        new_rt = hass.data[DOMAIN]
+        assert new_rt is not old_rt
+        release.set()
+        await stale
+        await _bg(hass)
+    assert hass.data[DOMAIN] is new_rt
+    assert new_rt.asn_db is db
+    assert db.loaded
+
+
+@pytest.mark.parametrize("bad", ["1136", {"1136": 1}])
+async def test_build_settings_rejects_asn_container(hass: HomeAssistant, bad) -> None:
+    """Scalar/mapping lists raise; setup then enforces with zero exemptions."""
+    with pytest.raises(ValueError):
+        build_settings({CONF_ALLOWED_ASNS: bad})
+    await _setup(hass, **{CONF_ALLOWED_ASNS: bad})
+    rt = hass.data[DOMAIN]
+    assert rt.settings.allowed_asns == frozenset()
+    assert rt.settings.allowed_countries == frozenset({"NL"})
+
+
+def test_build_safe_settings_drops_invalid_asns() -> None:
+    """Invalid entries are dropped individually; a bad container yields none."""
+    assert build_safe_settings(
+        {CONF_ALLOWED_ASNS: ["AS1136", "1_136"]}
+    ).allowed_asns == frozenset({1136})
+    assert build_safe_settings({CONF_ALLOWED_ASNS: "1136"}).allowed_asns == frozenset()
+    assert build_settings({CONF_ALLOWED_ASNS: ("AS1136", 33915, "")}).allowed_asns == (
+        frozenset({1136, 33915})
+    )
+    assert build_settings({}).allowed_asns == frozenset()
+
+
+async def test_asn_unavailable_issue_lifecycle(hass: HomeAssistant) -> None:
+    """Issue iff list non-empty and db not loaded; cleared on swap and empty list."""
+    entry = await _setup(hass, **{CONF_ALLOWED_ASNS: [1136]})
+    await _bg(hass)
+    issue = _issue(hass, ISSUE_ASN)
+    assert issue is not None
+    assert issue.severity is ir.IssueSeverity.WARNING
+    assert issue.is_fixable is False
+    db = hass.data[DOMAIN].asn_db
+    assert db.loaded is False
+    db._swap(FakeReader(ASN_RECORDS), "2026-11")  # simulated swap + notify
+    assert _issue(hass, ISSUE_ASN) is None
+    db.close()
+    assert _issue(hass, ISSUE_ASN) is not None
+    _set_options(hass, entry, **{CONF_ALLOWED_ASNS: []})
+    await hass.async_block_till_done()
+    assert _issue(hass, ISSUE_ASN) is None
+
+
+async def test_hosting_asn_issue(hass: HomeAssistant) -> None:
+    """Hosting ASNs warn with a placeholder; removed for a normal list and on teardown."""
+    entry = await _setup(hass, **{CONF_ALLOWED_ASNS: [16509]})
+    issue = _issue(hass, ISSUE_HOSTING_ASN)
+    assert issue is not None
+    assert issue.severity is ir.IssueSeverity.WARNING
+    assert issue.is_fixable is False
+    assert issue.translation_placeholders == {"asns": "AS16509 (Amazon AWS)"}
+
+    _set_options(hass, entry, **{CONF_ALLOWED_ASNS: [24940, 1136, 16509]})
+    await hass.async_block_till_done()
+    assert _issue(hass, ISSUE_HOSTING_ASN).translation_placeholders == {
+        "asns": "AS16509 (Amazon AWS), AS24940 (Hetzner)"
+    }
+    _set_options(hass, entry, **{CONF_ALLOWED_ASNS: [1136]})
+    await hass.async_block_till_done()
+    assert _issue(hass, ISSUE_HOSTING_ASN) is None
+    _set_options(hass, entry, **{CONF_ALLOWED_ASNS: [16509]})
+    await hass.async_block_till_done()
+    assert _issue(hass, ISSUE_HOSTING_ASN) is not None
+    _set_options(hass, entry, **{CONF_ALLOWED_ASNS: []})
+    await hass.async_block_till_done()
+    assert _issue(hass, ISSUE_HOSTING_ASN) is None
+    assert _issue(hass, ISSUE_ASN) is None
+
+    _set_options(hass, entry, **{CONF_ALLOWED_ASNS: [16509]})
+    await _bg(hass)
+    assert _issue(hass, ISSUE_HOSTING_ASN) is not None
+    assert _issue(hass, ISSUE_ASN) is not None
+    await hass.config_entries.async_set_disabled_by(entry.entry_id, ConfigEntryDisabler.USER)
+    await hass.async_block_till_done()
+    assert _issue(hass, ISSUE_HOSTING_ASN) is None
+    assert _issue(hass, ISSUE_ASN) is None
+
+
+async def test_hosting_asn_issue_absent_for_normal_list(hass: HomeAssistant) -> None:
+    """A carrier AS raises no hosting warning."""
+    await _setup(hass, **{CONF_ALLOWED_ASNS: [1136]})
+    assert _issue(hass, ISSUE_HOSTING_ASN) is None
+
+
+async def test_asn_sync_failure_caught(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A failing load is caught: db unloaded, issue active, other settings applied."""
+    entry = await _setup(hass)
+    rt = hass.data[DOMAIN]
+    with patch.object(GeoIPDatabase, "async_load", AsyncMock(side_effect=OSError("disk"))):
+        _set_options(
+            hass,
+            entry,
+            **{CONF_ALLOWED_ASNS: [1136], CONF_ALLOWED_COUNTRIES: ["NL", "BE"]},
+        )
+        await _bg(hass)
+    assert rt.settings.allowed_countries == frozenset({"NL", "BE"})
+    assert rt.settings.allowed_asns == frozenset({1136})
+    assert rt.asn_db.loaded is False
+    assert _issue(hass, ISSUE_ASN) is not None
+    assert "ASN database sync failed (OSError)" in caplog.text
+    assert "disk" not in caplog.text
+
+
+async def test_asn_exemption_end_to_end(hass: HomeAssistant, hass_client_no_auth) -> None:
+    """An allowlisted foreign AS passes the country filter but not the login lock."""
+    with _patch_disk():
+        await _setup(hass, **{CONF_ALLOWED_ASNS: [1136]})
+        await _bg(hass)
+    _fake_geoip(hass)
+    assert hass.data[DOMAIN].asn_db.loaded
+    client = await hass_client_no_auth()
+    assert (await client.get("/api/hafw_test", headers=_xff(FOREIGN))).status == 200
+    resp = await client.post(
+        "/auth/login_flow",
+        json={"client_id": "http://x/", "handler": ["homeassistant", None], "redirect_uri": "http://x/"},
+        headers=_xff(FOREIGN),
+    )
+    assert resp.status == 403
+    # Not on the allowlist: blocked by the country filter as before.
+    assert (await client.get("/api/hafw_test", headers=_xff(FOREIGN_NL.replace(".7", ".8")))).status == 403
+
+
+# --- final teardown robustness (repair round 2: VB5-VB7) -----------------------
+
+
+async def _disable_or_remove(
+    hass: HomeAssistant, entry: MockConfigEntry, action: str
+) -> None:
+    if action == "disable":
+        await hass.config_entries.async_set_disabled_by(
+            entry.entry_id, ConfigEntryDisabler.USER
+        )
+        assert entry.state is ConfigEntryState.NOT_LOADED
+    else:
+        assert await hass.config_entries.async_remove(entry.entry_id)
+    await hass.async_block_till_done()
+
+
+def _assert_torn_down(hass: HomeAssistant, entry: MockConfigEntry) -> None:
+    assert DOMAIN not in hass.data
+    assert UNLOCK_MANAGER_KEY not in hass.data
+    for key in (OPTIONS_LISTENER_KEY, module.ASN_LISTENER_KEY, module.ENTRY_CHANGED_KEY):
+        assert key not in hass.data
+    assert len(entry.update_listeners) == 0
+    for issue_id in ALL_ISSUES:
+        assert _issue(hass, issue_id) is None
+
+
+@pytest.mark.parametrize("action", ["disable", "remove"])
+async def test_failed_first_setup_then_disable_or_remove_closes_registry(
+    hass: HomeAssistant, action: str
+) -> None:
+    """VB5: no runtime was ever published, teardown still closes the registry."""
+    readers: list[FakeReader] = []
+    await _setup_http(hass, threshold=None)
+    entry = _make_entry(**{CONF_ALLOWED_ASNS: [1136]})
+    entry.add_to_hass(hass)
+    with (
+        _patch_disk(readers, country=True),
+        patch.object(module, "_async_get_manager", side_effect=RuntimeError("boom")),
+    ):
+        assert not await hass.config_entries.async_setup(entry.entry_id)
+        await _bg(hass)
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    assert DOMAIN not in hass.data
+    geoip = _registry(hass)[COUNTRY.label]
+    asn_db = _registry(hass)[ASN.label]
+    assert geoip.loaded
+    generation = geoip._generation
+
+    await _disable_or_remove(hass, entry, action)
+
+    assert not geoip.loaded and not asn_db.loaded
+    assert geoip._generation > generation
+    assert readers and all(r.closed for r in readers)
+    # The objects stay registered for reuse.
+    assert _registry(hass)[COUNTRY.label] is geoip
+    assert _registry(hass)[ASN.label] is asn_db
+    _assert_torn_down(hass, entry)
+
+
+@pytest.mark.parametrize("action", ["disable", "remove"])
+async def test_failed_first_setup_during_install_then_teardown_no_swap(
+    hass: HomeAssistant, aioclient_mock, action: str
+) -> None:
+    """VB5: an in-flight first country install cannot swap in after teardown."""
+    import threading
+
+    aioclient_mock.get(GEOIP_URL.format(year=2026, month=11), content=b"x")
+    install_started = threading.Event()
+    install_release = threading.Event()
+    installed: list[FakeReader] = []
+
+    def fake_install(directory, data, month, kind):
+        install_started.set()
+        assert install_release.wait(10)
+        reader = FakeReader({})
+        installed.append(reader)
+        return reader, True
+
+    await _setup_http(hass)
+    entry = _make_entry()
+    entry.add_to_hass(hass)
+    with (
+        patch.object(GeoIPDatabase, "async_update", _REAL_ASYNC_UPDATE),
+        patch("custom_components.ha_firewall.geoip._install", fake_install),
+    ):
+        with patch.object(
+            module, "_async_get_manager", side_effect=RuntimeError("boom")
+        ):
+            assert not await hass.config_entries.async_setup(entry.entry_id)
+        assert entry.state is ConfigEntryState.SETUP_ERROR
+        geoip = _registry(hass)[COUNTRY.label]
+        assert await hass.async_add_executor_job(install_started.wait, 10)
+        generation = geoip._generation
+
+        await _disable_or_remove(hass, entry, action)
+        assert geoip._generation > generation
+
+        install_release.set()
+        await _bg(hass)
+    assert installed and all(r.closed for r in installed)
+    assert not geoip.loaded
+    assert _registry(hass)[COUNTRY.label] is geoip
+    _assert_torn_down(hass, entry)
+
+
+async def test_deferred_retire_keeps_successor_state(hass: HomeAssistant) -> None:
+    """VB6: retiring the old manager late never touches the successor."""
+    with _patch_disk(country=True):
+        entry = await _setup(
+            hass, threshold=None, **{CONF_ALLOWED_ASNS: [1136, 16509]}
+        )
+        await _bg(hass)
+        with patch.object(
+            module, "_async_get_manager", side_effect=RuntimeError("boom")
+        ):
+            assert not await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+        assert entry.state is ConfigEntryState.SETUP_ERROR
+        old_rt = hass.data[DOMAIN]
+        old_mgr = hass.data[UNLOCK_MANAGER_KEY]
+
+        gate = asyncio.Event()
+        retire_started = asyncio.Event()
+        original_retire = old_mgr.async_retire
+
+        async def gated_retire() -> None:
+            retire_started.set()
+            await gate.wait()
+            await original_retire()
+
+        with patch.object(old_mgr, "async_retire", gated_retire):
+            await hass.config_entries.async_set_disabled_by(
+                entry.entry_id, ConfigEntryDisabler.USER
+            )
+            await retire_started.wait()
+            assert DOMAIN not in hass.data
+            assert _issue(hass, ISSUE_HOSTING_ASN) is None
+
+            # No block_till_done here: it would wait for the gated retirement.
+            await hass.config_entries.async_set_disabled_by(entry.entry_id, None)
+            for _ in range(20):
+                await asyncio.sleep(0)
+            assert entry.state is ConfigEntryState.LOADED
+            assert not old_mgr.retired
+            new_rt = hass.data[DOMAIN]
+            new_mgr = hass.data[UNLOCK_MANAGER_KEY]
+            assert new_rt is not old_rt and new_mgr is not old_mgr
+            assert _issue(hass, ISSUE_HOSTING_ASN) is not None
+            assert _issue(hass, ISSUE_THRESHOLD) is not None
+
+            gate.set()
+            await _bg(hass)
+
+    assert old_mgr.retired
+    assert hass.data[DOMAIN] is new_rt
+    assert hass.data[UNLOCK_MANAGER_KEY] is new_mgr and not new_mgr.retired
+    for key in (OPTIONS_LISTENER_KEY, module.ASN_LISTENER_KEY, module.ENTRY_CHANGED_KEY):
+        assert key in hass.data
+    assert len(entry.update_listeners) == 1
+    assert new_rt.geoip.loaded and new_rt.asn_db.loaded
+    assert _issue(hass, ISSUE_HOSTING_ASN) is not None
+    assert _issue(hass, ISSUE_THRESHOLD) is not None
+
+
+@pytest.mark.parametrize("registry_events", [True, False])
+async def test_unload_then_disable_tears_down(
+    hass: HomeAssistant, hass_client_no_auth, registry_events: bool
+) -> None:
+    """VB7: disabling an entry that was unloaded while enabled stops enforcing.
+
+    Pinned HA's unload shortcut for NOT_LOADED sends no UPDATED signal; the
+    teardown is reached via the registry updates of the disable, or (when
+    those do not fire, e.g. device and entities already disabled) via the
+    periodic owner check.
+    """
+    readers: list[FakeReader] = []
+    with _patch_disk(readers, country=True):
+        entry = await _setup(
+            hass, threshold=None, **{CONF_ALLOWED_ASNS: [1136, 16509]}
+        )
+        await _bg(hass)
+    rt = hass.data[DOMAIN]
+    geoip, asn_db = rt.geoip, rt.asn_db
+    client = await hass_client_no_auth()
+    assert (
+        await client.get("/api/hafw_test", headers=_xff(BLOCKED_FOREIGN))
+    ).status == 403
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.NOT_LOADED
+    assert hass.data[DOMAIN] is rt  # retained by design while enabled
+    assert (
+        await client.get("/api/hafw_test", headers=_xff(BLOCKED_FOREIGN))
+    ).status == 403
+
+    if registry_events:
+        await hass.config_entries.async_set_disabled_by(
+            entry.entry_id, ConfigEntryDisabler.USER
+        )
+        await hass.async_block_till_done()
+    else:
+        with (
+            patch(
+                "homeassistant.helpers.entity_registry."
+                "async_config_entry_disabled_by_changed"
+            ),
+            patch(
+                "homeassistant.helpers.device_registry."
+                "async_config_entry_disabled_by_changed"
+            ),
+        ):
+            await hass.config_entries.async_set_disabled_by(
+                entry.entry_id, ConfigEntryDisabler.USER
+            )
+            await hass.async_block_till_done()
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(minutes=2))
+        await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.NOT_LOADED
+    _assert_torn_down(hass, entry)
+    assert not geoip.loaded and not asn_db.loaded
+    assert readers and all(r.closed for r in readers)
+    assert (
+        await client.get("/api/hafw_test", headers=_xff(BLOCKED_FOREIGN))
+    ).status == 200
+
+
+async def test_enabled_unload_and_reload_keep_enforcing(
+    hass: HomeAssistant, hass_client_no_auth
+) -> None:
+    """VB7 regression: an enabled entry keeps enforcing over unload and reload."""
+    with _patch_disk(country=True):
+        entry = await _setup(hass)
+        await _bg(hass)
+    rt = hass.data[DOMAIN]
+    client = await hass_client_no_auth()
+    assert (
+        await client.get("/api/hafw_test", headers=_xff(BLOCKED_FOREIGN))
+    ).status == 403
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    # Past the owner-check interval, below HTTP's 5-minute config revert.
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(minutes=2))
+    await hass.async_block_till_done()
+    assert hass.data[DOMAIN] is rt
+    assert rt.geoip.loaded
+    assert OPTIONS_LISTENER_KEY in hass.data
+    assert (
+        await client.get("/api/hafw_test", headers=_xff(BLOCKED_FOREIGN))
+    ).status == 403
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    original = module._async_get_manager
+
+    async def slow_get_manager(hass_, entry_):
+        started.set()
+        await release.wait()
+        return await original(hass_, entry_)
+
+    with patch.object(module, "_async_get_manager", slow_get_manager):
+        task = hass.async_create_task(hass.config_entries.async_reload(entry.entry_id))
+        await started.wait()
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(minutes=3))
+        await asyncio.sleep(0)
+        assert hass.data[DOMAIN] is rt
+        assert (
+            await client.get("/api/hafw_test", headers=_xff(BLOCKED_FOREIGN))
+        ).status == 403
+        release.set()
+        assert await task
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.LOADED
+    assert hass.data[DOMAIN] is not rt
+    assert (
+        await client.get("/api/hafw_test", headers=_xff(BLOCKED_FOREIGN))
+    ).status == 403
