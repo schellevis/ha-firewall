@@ -8,8 +8,13 @@ uv pip install --python .venv/bin/python -r requirements_test.txt
 PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest -p no:cacheprovider -q
 ```
 
-345 tests (pytest-homeassistant-custom-component 0.13.375 → Home Assistant
-2026.10.4, aiohttp 3.14.5). Tests never touch the network.
+345 tests (`pytest-homeassistant` 2026.11.3 → Home Assistant 2026.11.3, aiohttp
+3.14.5; also green on 2026.12.0b2). Tests never touch the network.
+
+`pytest-homeassistant` is Home Assistant's own test package and is versioned like
+Home Assistant: to test against another release, install
+`pytest-homeassistant==<version>`. The older `pytest-homeassistant-custom-component`
+stopped at 2026.10.4 and cannot load Home Assistant 2026.11 or newer.
 
 | File | Covers |
 |---|---|
@@ -23,6 +28,12 @@ PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest -p no:cacheprovider -q
 
 ### Test-harness pitfalls (learned while building)
 
+- `pyproject.toml` sets `addopts = "-p no:respx"`: Home Assistant aliases `httpx`
+  to `httpx2` on import and fails if respx's pytest plugin imported `httpx` first.
+  Whether that happens depends on entry-point load order, so without the option
+  the suite can break in one venv and work in another.
+- Custom integrations are enabled by default in `pytest-homeassistant`; no
+  `enable_custom_integrations` wrapper fixture is needed.
 - `tests/conftest.py` overrides `hass_config_dir` with `hass_tmp_config_dir`;
   without it HA writes (`ip_bans.yaml`, `.storage/*`) land in the plugin's
   `testing_config` inside `.venv` and leak between runs.

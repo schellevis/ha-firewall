@@ -5,9 +5,11 @@ behaviour is in [`README.md`](../README.md); contributor conventions are in
 [`AGENTS.md`](../AGENTS.md); testing is in [`TESTING.md`](TESTING.md).
 
 All upstream references below were checked against the **published Home Assistant
-2026.10.4 wheel** and **aiohttp 3.14.5** (the versions pinned by
-`pytest-homeassistant-custom-component==0.13.375`). The HA `dev` branch differs in
-places (see "Version pitfalls") — always verify against the pinned wheel.
+2026.10.4 wheel** and **aiohttp 3.14.5**, and re-checked on 2026-11-30 against
+**2026.12.0b2** (same aiohttp; middleware order, `forwarded.py`, login routes and
+the ban accounting unchanged — see "Version pitfalls"). The test suite pins
+`pytest-homeassistant==2026.11.3`. The HA `dev` branch differs in places — always
+verify against a published wheel.
 
 ## Goals and non-goals
 
@@ -196,8 +198,8 @@ allowlisted AS is still blocked).
   otherwise evade a ban on the other (review #13). `process_wrong_login` itself is
   **not** used: it logs the requested URL — which contains the secret id — and
   does a reverse-DNS lookup of the visitor IP. HA 2026.10.4 has no separate
-  accounting helper (the `dev` branch's `_async_count_wrong_login` does not exist
-  in the release).
+  accounting helper; 2026.12 adds `_async_count_wrong_login`, but it is private
+  and `process_wrong_login` still logs the URL, so the adapter stays.
 - **Limiter** (wrong codes on the valid id, window 1 h; review #4):
   - per *source* (IPv4 address or IPv6 `/64`, so rotating interface ids does not
     help): 5 → that source is limited;
@@ -425,7 +427,11 @@ path.
 - `hass.async_add_executor_job(target, *args)` accepts **no keyword arguments** —
   wrap with `functools.partial`.
 - `Store.async_save` does not confirm persistence (see TOTP unlock).
-- `process_wrong_login` logs the URL and does reverse DNS; no `_async_count_wrong_login`.
+- `process_wrong_login` logs the URL and does reverse DNS; no `_async_count_wrong_login`
+  (2026.12 adds it as a private helper and bounds the reverse DNS to 1 s, but still
+  logs the URL).
+- 2026.12: `util.network.is_local` treats all of `fc00::/7` as local (was
+  `fd00::/8`), so the login lock and country filter inherit that wider range.
 - `homeassistant.helpers.http` logs every view path at DEBUG (including the unlock
   path); `aiohttp.access` logs request lines at INFO when enabled.
 

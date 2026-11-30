@@ -28,8 +28,8 @@ TOTP unlock via a secret URL, two switches and a blocked-requests sensor. See
 - `docs/DESIGN.md` — design decisions, verified upstream facts and pitfalls. **Read it before changing `hook.py` or `unlock.py`.**
 - `docs/TESTING.md` — test overview, test-harness pitfalls, end-to-end test.
 - `scripts/e2e/` — end-to-end test against a real Home Assistant 2026.10.4 container (needs Docker).
-- `tests/` — pytest suite (pytest-homeassistant-custom-component).
-- `pyproject.toml` — pytest config (`asyncio_mode = "auto"`, `testpaths = ["tests"]`).
+- `tests/` — pytest suite (`pytest-homeassistant`, Home Assistant's own test package).
+- `pyproject.toml` — pytest config (`asyncio_mode = "auto"`, `testpaths = ["tests"]`, `-p no:respx`).
 - `requirements_test.txt` — pinned test/dev dependencies.
 
 ## Development environment
@@ -83,5 +83,5 @@ Do not add network access to tests: the GeoIP download is exercised via the
   keys and the same `{placeholder}` tokens.
 - Entity naming uses `_attr_has_entity_name = True` plus
   `_attr_translation_key`; unique ids are `<entry_id>_<key>`.
-- Verify Home Assistant APIs against the pinned release (2026.10.4 in `.venv`), not the HA `dev` branch — they differ (see `docs/DESIGN.md` "Version pitfalls").
+- Verify Home Assistant APIs against a published release (the test pin, 2026.11.3, is in `.venv`; the minimum supported version is 2026.10.0), not the HA `dev` branch — they differ (see `docs/DESIGN.md` "Version pitfalls").
 - After upgrading Home Assistant or aiohttp, run the full suite: the request hook depends on private aiohttp internals and `tests/test_hook.py` guards them.

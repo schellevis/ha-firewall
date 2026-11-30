@@ -15,7 +15,7 @@ from unittest.mock import patch
 from mmdb_writer import MMDBWriter
 import netaddr
 import pytest
-from pytest_homeassistant_custom_component.test_util.aiohttp import (
+from pytest_homeassistant.test_util.aiohttp import (
     AiohttpClientMockResponse,
 )
 
