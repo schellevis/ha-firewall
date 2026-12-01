@@ -65,6 +65,8 @@ from custom_components.ha_firewall.const import (
     ISSUE_THRESHOLD,
 )
 from custom_components.ha_firewall.geoip import ASN, COUNTRY, GeoIPDatabase
+from custom_components.ha_firewall.runtime import FirewallRuntime
+from custom_components.ha_firewall.switch import BlockLogSwitch
 from custom_components.ha_firewall.unlock import (
     UNLOCK_MANAGER_KEY,
     UnlockResult,
@@ -1801,6 +1803,40 @@ async def test_log_blocked_switch_runs_the_writer(
         )
         assert rt.log_blocked is False and not log.active
         assert hass.data[DOMAIN] is rt
+    finally:
+        log.stop()
+        thread.join(5)
+    assert not thread.is_alive()
+
+
+async def test_retired_log_blocked_switch_leaves_the_writer_alone(
+    hass: HomeAssistant,
+) -> None:
+    """A switch holding a replaced or torn-down runtime does not touch the writer."""
+    entry = await _setup(hass)
+    rt = hass.data[DOMAIN]
+    log = rt.block_log
+    await hass.services.async_call(
+        "switch", "turn_on", {"entity_id": LOG_BLOCKED}, blocking=True
+    )
+    thread = log._thread
+    try:
+        retired = FirewallRuntime(
+            entry_id=entry.entry_id, settings=rt.settings, block_log=log
+        )
+        stale = BlockLogSwitch(entry, retired, "log_blocked", "log_blocked", "mdi:x")
+        stale.hass = hass
+        stale._set(False)
+        assert retired.log_blocked is False
+        assert rt.log_blocked is True and log.active
+
+        await hass.config_entries.async_set_disabled_by(
+            entry.entry_id, ConfigEntryDisabler.USER
+        )
+        await hass.async_block_till_done()
+        assert DOMAIN not in hass.data and not log.active
+        stale._set(True)
+        assert not log.active
     finally:
         log.stop()
         thread.join(5)
