@@ -60,7 +60,7 @@ from .rules import (
     parse_networks,
     sanitize,
 )
-from .runtime import FirewallRuntime
+from .runtime import FirewallRuntime, active
 from .unlock import (
     UNLOCK_MANAGER_KEY,
     UnlockManager,
@@ -336,12 +336,13 @@ class FirewallOptionsFlow(_TotpStepMixin, OptionsFlow):
 
     def _connection_placeholders(self) -> dict[str, str]:
         """Evaluate the requesting client with the live runtime; no side effects."""
-        rt: FirewallRuntime | None = self.hass.data.get(DOMAIN)
+        found = active(self.hass)
         request = current_request.get()
         remote = request.remote if request is not None else None
         chain = forwarded_for(request) if request is not None else []
-        if rt is None:
+        if found is None:
             return dict.fromkeys(_CHECK_KEYS, _NONE)
+        rt: FirewallRuntime = found[0]
         mgr = self.hass.data.get(UNLOCK_MANAGER_KEY)
         geoip = rt.geoip
         loaded = geoip is not None and geoip.loaded

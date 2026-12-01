@@ -23,7 +23,7 @@ from custom_components.ha_firewall.const import DOMAIN, EVENT_BLOCKED
 from custom_components.ha_firewall.hook import install_hook
 from custom_components.ha_firewall.runtime import FirewallSettings
 
-from .test_hook import FOREIGN, FakeGeoIP, _runtime, _setup_http, _xff
+from .test_hook import FOREIGN, FakeGeoIP, _enable, _runtime, _setup_http, _xff
 
 
 def _finish(log: BlockLog) -> None:
@@ -289,6 +289,7 @@ async def test_hook_logs_every_block_only_when_opted_in(
         log_blocked=enabled,
         block_log=log,
     )
+    _enable(hass)
     assert install_hook(hass) is True
     try:
         client = await hass_client_no_auth()
@@ -325,6 +326,7 @@ async def test_scoped_ipv6_address_is_sanitized(
         geoip=FakeGeoIP({}),
         block_log=log,
     )
+    _enable(hass)
     assert install_hook(hass) is True
     events = async_capture_events(hass, EVENT_BLOCKED)
     scoped = "2001:db8::1%a b\u2028" + "x" * 300

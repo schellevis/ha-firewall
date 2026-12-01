@@ -36,7 +36,6 @@ from homeassistant.util.json import load_json
 import pyotp
 
 from .const import (
-    DOMAIN,
     EVENT_UNLOCKED,
     LIMIT_GLOBAL,
     LIMIT_GLOBAL_HARD,
@@ -45,6 +44,7 @@ from .const import (
     MIN_UNLOCK_MINUTES,
 )
 from .rules import IPAddress, clamp_minutes, parse_ip, resolve_client
+from .runtime import active
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -570,8 +570,11 @@ class UnlockView(HomeAssistantView):
         self, request: web.Request, unlock_id: str
     ) -> tuple[HomeAssistant, UnlockManager, IPAddress] | web.Response:
         hass: HomeAssistant = request.app[KEY_HASS]
-        rt = hass.data.get(DOMAIN)
-        trusted = rt.settings.trusted if rt is not None else ()
+        found = active(hass)
+        if found is None:
+            return _not_found()
+        rt, _entry = found
+        trusted = rt.settings.trusted
         # The identity the firewall itself uses: a mixed forwarded chain is
         # unidentified, so a local hop is never unlocked, counted or banned.
         ip = resolve_client(request.remote, forwarded_for(request), trusted)

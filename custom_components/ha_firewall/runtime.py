@@ -2,20 +2,40 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from typing import TYPE_CHECKING
-
-from homeassistant.util import dt as dt_util
-
-from .const import BLOCK_EMIT_LIMIT, BLOCK_EMIT_WINDOW, BLOCK_LOG_INTERVAL
-from .rules import IPNetwork
+import logging
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    import asyncio
+
     from .blocklog import BlockLog
-    from .rules import AsnInfo
     from .geoip import GeoIPDatabase
+    from .rules import AsnInfo
+
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.util import dt as dt_util
+
+from .const import (
+    BLOCK_EMIT_LIMIT,
+    BLOCK_EMIT_WINDOW,
+    BLOCK_LOG_INTERVAL,
+    CONF_ALLOWED_ASNS,
+    CONF_ALLOWED_COUNTRIES,
+    CONF_TRUSTED_NETWORKS,
+    CONF_UNLOCK_MINUTES,
+    DEFAULT_ALLOWED_ASNS,
+    DEFAULT_ALLOWED_COUNTRIES,
+    DEFAULT_TRUSTED_NETWORKS,
+    DEFAULT_UNLOCK_MINUTES,
+    DOMAIN,
+)
+from .rules import IPNetwork, clamp_minutes, parse_asns, parse_networks
+
+_LOGGER = logging.getLogger(__name__)
 
 MAX_TRACKED_BLOCKS = 10_000
 
@@ -48,6 +68,25 @@ class BlockStats:
     emit_count: int = 0
     suppressed: int = 0
 
+    def roll_over(self, today: date) -> None:
+        """Reset the daily counter when `today` is a later local day.
+
+        Like `reset()`, including the listener notification, but the stored
+        day is `today` rather than the wall clock. A block that already
+        rolled the day is left as it is.
+        """
+        if self.day is None or self.day == today:
+            return
+        self.day = today
+        self.count = 0
+        self.last_ip = None
+        self.last_country = None
+        self.last_rule = None
+        self.last_path = None
+        self.last_blocked_at = None
+        for listener in list(self.listeners):
+            listener()
+
     def record(
         self, ip: str, country: str | None, rule: str, path: str, now: datetime
     ) -> bool:
@@ -56,6 +95,7 @@ class BlockStats:
         `path` and `country` must already be sanitized by the caller
         (`rules.sanitize`; escaping twice would double the backslashes).
         """
+        self.roll_over(dt_util.as_local(now).date())
         if self.day is None:
             self.day = dt_util.as_local(now).date()
         self.count += 1
@@ -119,26 +159,128 @@ class BlockStats:
             listener()
 
 
+def _str_list(value: Any, name: str) -> list[str]:
+    if not isinstance(value, (list, tuple)):
+        raise ValueError(f"{name} must be a list")  # noqa: TRY004
+    return [str(item) for item in value]
+
+
+def build_settings(options: Mapping[str, Any]) -> FirewallSettings:
+    """Build immutable settings from entry options (raises ValueError)."""
+    countries = _str_list(
+        options.get(CONF_ALLOWED_COUNTRIES, DEFAULT_ALLOWED_COUNTRIES),
+        CONF_ALLOWED_COUNTRIES,
+    )
+    networks = _str_list(
+        options.get(CONF_TRUSTED_NETWORKS, DEFAULT_TRUSTED_NETWORKS),
+        CONF_TRUSTED_NETWORKS,
+    )
+    return FirewallSettings(
+        allowed_countries=frozenset(c.upper() for c in countries),
+        trusted=tuple(parse_networks(networks)),
+        unlock_minutes=clamp_minutes(
+            options.get(CONF_UNLOCK_MINUTES, DEFAULT_UNLOCK_MINUTES)
+        ),
+        allowed_asns=frozenset(
+            parse_asns(options.get(CONF_ALLOWED_ASNS, DEFAULT_ALLOWED_ASNS))
+        ),
+    )
+
+
+def build_safe_settings(options: Mapping[str, Any]) -> FirewallSettings:
+    """Best-effort settings from invalid options, erring on the strict side.
+
+    Used at setup so invalid stored options never leave Home Assistant without
+    a firewall: unusable trusted networks are dropped (they would only have
+    allowed more), an unusable country list falls back to the default and an
+    unusable duration to the default duration. Any exception (not only
+    ValueError) takes the same fallback, so a stored value such as an
+    overflowing unlock duration cannot stop the firewall from starting.
+    """
+    try:
+        getter = options.get
+    except Exception:  # noqa: BLE001 - the container itself may be unusable
+        options = {}
+        getter = options.get
+    try:
+        countries = frozenset(
+            c.upper()
+            for c in _str_list(
+                getter(CONF_ALLOWED_COUNTRIES, DEFAULT_ALLOWED_COUNTRIES),
+                CONF_ALLOWED_COUNTRIES,
+            )
+        )
+    except Exception:  # noqa: BLE001 - strict fallback
+        countries = frozenset(DEFAULT_ALLOWED_COUNTRIES)
+    trusted: list[IPNetwork] = []
+    try:
+        networks = _str_list(
+            getter(CONF_TRUSTED_NETWORKS, DEFAULT_TRUSTED_NETWORKS),
+            CONF_TRUSTED_NETWORKS,
+        )
+    except Exception:  # noqa: BLE001 - strict fallback
+        networks = []
+    for network in networks:
+        try:
+            trusted.extend(parse_networks([network]))
+        except Exception:  # noqa: BLE001 - drop one unusable network
+            continue
+    try:
+        minutes = clamp_minutes(getter(CONF_UNLOCK_MINUTES, DEFAULT_UNLOCK_MINUTES))
+    except Exception:  # noqa: BLE001 - OverflowError included; strict fallback
+        minutes = DEFAULT_UNLOCK_MINUTES
+    # Dropping an AS only removes an exemption (strict); a bad container
+    # yields no exemptions at all and is never iterated.
+    asns: set[int] = set()
+    try:
+        raw_asns = getter(CONF_ALLOWED_ASNS, DEFAULT_ALLOWED_ASNS)
+    except Exception:  # noqa: BLE001 - strict fallback
+        raw_asns = ()
+    if isinstance(raw_asns, (list, tuple)):
+        for value in raw_asns:
+            try:
+                asns.update(parse_asns([value]))
+            except Exception:  # noqa: BLE001 - drop one unusable AS
+                continue
+    return FirewallSettings(
+        countries,
+        tuple(trusted),
+        minutes,
+        frozenset(asns),
+    )
+
+
+def _settings_from(options: Mapping[str, Any]) -> FirewallSettings:
+    try:
+        return build_settings(options)
+    except Exception as err:  # noqa: BLE001 - never leave HA unprotected
+        _LOGGER.error(
+            "HA Firewall: invalid options (%s); enforcing with safe fallbacks", err
+        )
+        return build_safe_settings(options)
+
+
 @dataclass
 class FirewallRuntime:
-    """State shared between the middleware, switches, sensor and setup."""
+    """Process-wide firewall state; created once, never replaced or removed."""
 
-    entry_id: str
     settings: FirewallSettings
+    geoip: GeoIPDatabase[str]
+    asn_db: GeoIPDatabase[AsnInfo]
+    block_log: BlockLog
     login_lock: bool = True
     country_filter: bool = True
+    method_filter: bool = True
     # Opt-in (switch): write every blocked request to the block log file.
     log_blocked: bool = False
-    geoip: GeoIPDatabase | None = None
-    # Always set by async_setup_entry (one object per process, see __init__).
-    asn_db: GeoIPDatabase[AsnInfo] | None = None
     stats: BlockStats = field(default_factory=BlockStats)
-    # Process-wide writer; only active while `log_blocked` is set.
-    block_log: BlockLog | None = None
-    hook_installed: bool = True
-    # True for the runtime a first setup publishes before its first await;
-    # replaced by the final runtime in the setup's publication turn.
-    provisional: bool = False
+    hook_installed: bool = False
+    # The sensor restored the persisted count in this lifetime.
+    stats_restored: bool = False
+    # Retirement of the last popped UnlockManager.
+    retiring: asyncio.Task[None] | None = None
+    # Identity of the options `settings` was last derived from.
+    options_seen: Mapping[str, Any] | None = None
 
     def sync_block_log(self) -> None:
         """Run the block log writer exactly while `log_blocked` is on."""
@@ -148,3 +290,23 @@ class FirewallRuntime:
             self.block_log.start()
         else:
             self.block_log.stop()
+
+    def reset_flags(self) -> None:
+        """Rule switches on, block log off (a new lifetime's defaults)."""
+        self.login_lock = True
+        self.country_filter = True
+        self.method_filter = True
+        self.log_blocked = False
+
+
+@callback
+def active(hass: HomeAssistant) -> tuple[FirewallRuntime, ConfigEntry] | None:
+    """The state and the enabled firewall entry, or None when nothing is enforced."""
+    rt: FirewallRuntime | None = hass.data.get(DOMAIN)
+    if rt is None:
+        return None
+    for entry in hass.config_entries.async_entries(
+        DOMAIN, include_ignore=False, include_disabled=False
+    ):
+        return rt, entry
+    return None

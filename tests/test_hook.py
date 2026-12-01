@@ -5,18 +5,22 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from ipaddress import ip_address, ip_network
 import logging
+from pathlib import Path
+import tempfile
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from aiohttp import web, web_app
 from homeassistant.components.http import HomeAssistantView
 from homeassistant.components.http.ban import KEY_BAN_MANAGER
+from homeassistant.config_entries import ConfigEntryDisabler
 from homeassistant.core import HomeAssistant
 from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
-from pytest_homeassistant.common import async_capture_events
+from pytest_homeassistant.common import MockConfigEntry, async_capture_events
 import pytest
 
+from custom_components.ha_firewall.blocklog import BlockLog
 from custom_components.ha_firewall.const import (
     BLOCK_EMIT_LIMIT,
     BLOCK_EMIT_WINDOW,
@@ -62,7 +66,19 @@ def _runtime(**kwargs) -> FirewallRuntime:
         "settings", FirewallSettings(frozenset({"NL"}), (), 60)
     )
     kwargs.setdefault("geoip", FakeGeoIP({FOREIGN: "US", "203.0.113.7": "NL"}))
-    return FirewallRuntime(entry_id="entry", settings=settings, **kwargs)
+    kwargs.setdefault("asn_db", FakeGeoIP({}, loaded=False))
+    if "block_log" not in kwargs:
+        kwargs["block_log"] = BlockLog(
+            Path(tempfile.mkdtemp(prefix="hafw-hook-")) / "blocked.log"
+        )
+    return FirewallRuntime(settings=settings, **kwargs)
+
+
+def _enable(hass: HomeAssistant) -> MockConfigEntry:
+    """An enabled entry, so `active()` sees the bare runtime these tests publish."""
+    entry = MockConfigEntry(domain=DOMAIN)
+    entry.add_to_hass(hass)
+    return entry
 
 
 async def _setup_http(hass: HomeAssistant) -> None:
@@ -86,6 +102,7 @@ async def env(hass: HomeAssistant, hass_client_no_auth, request):
     """HTTP app with runtime and hook installed (timing parameterized)."""
     await _setup_http(hass)
     hass.data[DOMAIN] = _runtime()
+    _enable(hass)
     if request.param == "before":
         assert hass.http.app.frozen is False
         assert install_hook(hass) is True
@@ -191,6 +208,7 @@ async def test_cache_regression(hass: HomeAssistant, hass_client_no_auth) -> Non
     """A route served before installation is filtered after installation."""
     await _setup_http(hass)
     hass.data[DOMAIN] = _runtime()
+    _enable(hass)
     client = await hass_client_no_auth()
     resp = await client.get("/api/hafw_test", headers=_xff("8.8.8.8"))
     assert resp.status == 200
@@ -315,6 +333,7 @@ async def test_token_not_blocked_by_login_lock(
     await _setup_http(hass)
     assert await async_setup_component(hass, "auth", {})
     hass.data[DOMAIN] = _runtime()
+    _enable(hass)
     assert install_hook(hass)
     client = await hass_client_no_auth()
     resp = await client.post(
@@ -336,10 +355,7 @@ async def test_token_not_blocked_by_login_lock(
 
 
 async def test_country_filter_without_geoip(env, hass: HomeAssistant) -> None:
-    """No database (or not loaded) means the country rule is skipped."""
-    hass.data[DOMAIN].geoip = None
-    resp = await env.get("/api/hafw_test", headers=_xff(FOREIGN))
-    assert resp.status == 200
+    """An unloaded database means the country rule is skipped."""
     hass.data[DOMAIN].geoip = FakeGeoIP({}, loaded=False)
     resp = await env.get("/api/hafw_test", headers=_xff(FOREIGN))
     assert resp.status == 200
@@ -356,8 +372,20 @@ async def test_switches_off(env, hass: HomeAssistant) -> None:
 
 
 async def test_runtime_absent_passthrough(env, hass: HomeAssistant) -> None:
-    """Without runtime everything passes."""
+    """No state, no enabled entry, or a disabled entry: the request passes."""
     hass.data.pop(DOMAIN)
+    resp = await env.get("/api/hafw_test", headers=_xff(FOREIGN))
+    assert resp.status == 200
+
+    hass.data[DOMAIN] = _runtime()
+    entry = hass.config_entries.async_entries(DOMAIN)[0]
+    del hass.config_entries._entries[entry.entry_id]  # noqa: SLF001
+    resp = await env.get("/api/hafw_test", headers=_xff(FOREIGN))
+    assert resp.status == 200
+
+    MockConfigEntry(
+        domain=DOMAIN, disabled_by=ConfigEntryDisabler.USER
+    ).add_to_hass(hass)
     resp = await env.get("/api/hafw_test", headers=_xff(FOREIGN))
     assert resp.status == 200
 
@@ -460,6 +488,7 @@ async def test_wrong_order_detected_and_fails_closed(
     """Firewall outside HA's forwarded middleware: reported, and spoofing fails closed."""
     await _setup_http(hass)
     hass.data[DOMAIN] = _runtime()
+    _enable(hass)
     client = await hass_client_no_auth()
     assert install_hook(hass) is True
     app = hass.http.app

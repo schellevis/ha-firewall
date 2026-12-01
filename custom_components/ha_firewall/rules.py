@@ -18,6 +18,7 @@ from ipaddress import (
 from homeassistant.util.network import is_local
 
 from .const import (
+    ALLOWED_METHODS,
     LOGIN_PATH_PREFIXES,
     LOGIN_PATHS_EXACT,
     MAX_ASN,
@@ -36,6 +37,7 @@ class Rule(StrEnum):
 
     LOGIN = "login"
     COUNTRY = "country"
+    METHOD = "method"
 
 
 @dataclass(frozen=True, slots=True)
@@ -224,8 +226,10 @@ def decide(
     forwarded_for: Sequence[str] = (),
     lookup_asn: Callable[[IPAddress], AsnInfo | None] | None = None,
     allowed_asns: frozenset[int] = frozenset(),
+    method: str = "GET",
+    method_filter: bool = False,
 ) -> Decision:
-    """Decide whether a request is allowed (rows 2-7 of the decision order).
+    """Decide whether a request is allowed (rows 2-8 of the decision order).
 
     An address the country filter would block is allowed when its AS number
     is on ``allowed_asns``. That lookup runs only in the would-block case.
@@ -235,6 +239,8 @@ def decide(
         return Decision(True)
     if is_unlock_path(path):
         return Decision(True)
+    if method_filter and method not in ALLOWED_METHODS:
+        return Decision(False, Rule.METHOD)
     if ip is not None and is_unlocked(ip):
         return Decision(True)
     if login_lock and is_login_path(path):
@@ -309,6 +315,8 @@ def check(
             forwarded_for=forwarded_for,
             lookup_asn=lookup_asn,
             allowed_asns=allowed_asns,
+            method="GET",
+            method_filter=False,
         )
 
     asn = lookup_asn(ip) if ip is not None and lookup_asn is not None else None

@@ -7,22 +7,22 @@ Instructions for automated agents and contributors working in this repository.
 A Home Assistant custom integration, domain `ha_firewall`, that filters HTTP
 requests to Home Assistant's own aiohttp web server: a login lock (login flow
 reachable only from local/trusted/unlocked IPs), a country filter, emergency
-TOTP unlock via a secret URL, three switches (login lock, country filter,
-blocked-requests file) and a blocked-requests sensor. See
+TOTP unlock via a secret URL, four switches (login lock, country filter,
+method filter, blocked-requests file) and a blocked-requests sensor. See
 `README.md` for user-facing behaviour, the trust boundary and limitations.
 
 ## Repository layout
 
 - `custom_components/ha_firewall/` — the integration.
-  - `const.py` — shared constants (domain, config keys, defaults, login/unlock paths, limits, GeoIP and ASN URLs/paths, the `HOSTING_ASNS` advisory table, event and issue ids). Module-private tuning constants live in their module (e.g. `geoip.py` size limits and sentinels, `unlock.py` TOTP step and tracking caps).
-  - `rules.py` — pure, I/O-free decision logic (`decide`, `parse_ip`, `parse_networks`, `is_login_path`, `is_unlock_path`). Its only Home Assistant import is `homeassistant.util.network.is_local`.
-  - `runtime.py` — shared mutable runtime state (`FirewallRuntime`, immutable `FirewallSettings`, `BlockStats`). `FirewallRuntime.provisional` marks the runtime a first setup publishes before its first await.
+  - `const.py` — shared constants (domain, config keys, defaults, login/unlock paths, limits, GeoIP and ASN URLs/paths, the `HOSTING_ASNS` advisory table, event and issue ids, `ALLOWED_METHODS` and the `ALLOW_HEADER` sent with a method-filter 405). Module-private tuning constants live in their module (e.g. `geoip.py` size limits and sentinels, `unlock.py` TOTP step and tracking caps).
+  - `rules.py` — pure, I/O-free decision logic (`decide`, `parse_ip`, `parse_networks`, `is_login_path`, `is_unlock_path`). `decide` takes `method` and `method_filter`; the method row is immediately after the unlock path. Its only Home Assistant import is `homeassistant.util.network.is_local`.
+  - `runtime.py` — the one process-wide `FirewallRuntime` (`active()`, immutable `FirewallSettings`, `BlockStats`). It is created once, never replaced, and `active()` is `None` when no entry is enabled.
   - `hook.py` — the aiohttp request middleware, its install (`install_hook`) and the middleware-order self-check (`hook_order_ok`); the middleware does no per-request I/O and no executor jobs. It re-imports `forwarded_for` from `unlock.py` (`from .hook import forwarded_for` still resolves).
   - `unlock.py` — TOTP verification, the unlock view, the grant/limiter/persistence `UnlockManager`, the HA native ban-accounting adapter `async_count_native_failure`, and `forwarded_for` (defined here so this module does not import `hook.py`).
   - `blocklog.py` — the opt-in blocked-requests log file (`BlockLog`): bounded queue filled by the middleware, rotating file written by a daemon thread.
   - `geoip.py` — DB-IP Lite MMDB download, validation, atomic swap and cached lookup for the country and ASN databases (`DatabaseKind`). `lookup` returns `None` instead of raising on a corrupt record (`InvalidDatabaseError`, `RecursionError`) and when a country code is not two ASCII letters. A download is rejected when the final URL scheme is not `https`; an http intermediate redirect hop followed by an https final hop is not detected.
   - `config_flow.py` — config + options flows (settings and TOTP enrollment/reset).
-  - `switch.py`, `sensor.py` — the three switches (`BlockLogSwitch` also starts/stops the block log writer) and the blocked-today sensor.
+  - `switch.py`, `sensor.py` — the four switches (`BlockLogSwitch` also starts/stops the block log writer) and the blocked-today sensor.
   - `__init__.py` — integration setup/unload/remove wiring.
   - `strings.json`, `translations/en.json`, `translations/nl.json` — UI strings.
   - `manifest.json` — integration manifest (`single_config_entry: true`, `config_flow: true`). `dependencies` is `http` only; there is no `after_dependencies` (setup does not wait for `cloud`).
@@ -74,11 +74,15 @@ Do not add network access to tests: the GeoIP download is exercised via the
 - Settings are immutable and swapped in a single assignment so enforcement
   continues uninterrupted on options changes; options are applied in place (no
   reload).
-- A first setup with no runtime in `hass.data` publishes a provisional
-  `FirewallRuntime` (`provisional=True`, settings from the stored options, both rule
-  switches on, block log off) and calls `install_hook` before its first
-  `await`. If that setup then fails, the provisional runtime stays and the login lock keeps enforcing.
-  A reload does not publish a provisional runtime.
+- One `FirewallRuntime` lives in `hass.data[DOMAIN]` for the process. The
+  first setup creates it (settings from the stored options, rule switches
+  on, block log off) and calls `install_hook` before its first `await`. If that
+  setup then fails, the same state stays and the login lock keeps enforcing. A
+  reload reuses it. `runtime.active(hass)` is what the middleware consults: the
+  state plus the enabled entry, or `None` (allow) when the entry is disabled or
+  gone. One `SIGNAL_CONFIG_ENTRY_CHANGED` listener applies options in place and,
+  together with unload and removal, calls `end_lifetime` where no further unload
+  of this lifetime will follow.
 - Log hygiene (security-critical): never log the unlock id, unlock path, TOTP
   code, secret or `User-Agent`, and never trigger reverse DNS. Wrong codes on
   the valid unlock id feed Home Assistant's native ban accounting via

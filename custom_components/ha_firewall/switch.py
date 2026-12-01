@@ -13,8 +13,7 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
 from . import FirewallConfigEntry, device_info
-from .const import DOMAIN
-from .runtime import FirewallRuntime
+from .runtime import FirewallRuntime, active
 
 
 async def async_setup_entry(
@@ -23,12 +22,15 @@ async def async_setup_entry(
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Set up the switches."""
-    runtime = entry.runtime_data.runtime
+    runtime = entry.runtime_data
     async_add_entities(
         [
             FirewallSwitch(entry, runtime, "login_lock", "login_lock", "mdi:lock"),
             FirewallSwitch(
                 entry, runtime, "country_filter", "country_filter", "mdi:earth"
+            ),
+            FirewallSwitch(
+                entry, runtime, "method_filter", "method_filter", "mdi:filter-remove"
             ),
             BlockLogSwitch(
                 entry, runtime, "log_blocked", "log_blocked", "mdi:text-box-outline"
@@ -65,6 +67,9 @@ class FirewallSwitch(SwitchEntity, RestoreEntity):
         self._attr_unique_id = f"{entry.entry_id}_{key}"
         self._attr_icon = icon
         self._attr_device_info = device_info(entry)
+        # False until async_added_to_hass finishes, and again once removed,
+        # so a retired entity cannot write the process-wide state.
+        self._attached = False
 
     @property
     def available(self) -> bool:
@@ -77,15 +82,23 @@ class FirewallSwitch(SwitchEntity, RestoreEntity):
         return bool(getattr(self._runtime, self._attribute))
 
     def _set(self, value: bool) -> None:
-        """Write the flag to the runtime."""
+        """Write the flag to the runtime, once this entity is the live one."""
+        if not self._attached or active(self.hass) is None:
+            return
         setattr(self._runtime, self._attribute, value)
 
     async def async_added_to_hass(self) -> None:
-        """Restore the previous on/off state."""
+        """Restore the previous on/off state after this entity is attached."""
         await super().async_added_to_hass()
         last = await self.async_get_last_state()
+        self._attached = True
         if last is not None and last.state in (STATE_ON, STATE_OFF):
             self._set(last.state == STATE_ON)
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Detach before removal so a late service call cannot write."""
+        self._attached = False
+        await super().async_will_remove_from_hass()
 
     async def _async_require_admin(self) -> None:
         """Raise Unauthorized unless the calling user (if any) is an admin."""
@@ -122,9 +135,9 @@ class BlockLogSwitch(FirewallSwitch):
     def _set(self, value: bool) -> None:
         """Write the flag and run the writer exactly while it is on.
 
-        The writer is process-wide: an entity whose runtime was replaced
-        (reload) or torn down must not start or stop it for its successor.
+        The writer is process-wide: a detached entity must not start or stop it.
         """
+        if not self._attached or active(self.hass) is None:
+            return
         super()._set(value)
-        if self.hass.data.get(DOMAIN) is self._runtime:
-            self._runtime.sync_block_log()
+        self._runtime.sync_block_log()

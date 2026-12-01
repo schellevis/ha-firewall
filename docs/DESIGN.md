@@ -120,6 +120,11 @@ emergency unlock:
   outside client), and for direct connections the peer *is* the client.
 - These are private aiohttp attributes. `tests/test_hook.py` fails if they change —
   re-run the suite after every HA/aiohttp upgrade.
+- On every request the middleware calls `runtime.active(hass)`: the one
+  process-wide state plus the enabled `ha_firewall` entry, or `None`. `None`
+  (no state, or the entry disabled, ignored or removed) allows the request.
+  The call only reads `hass.data` and the in-memory config-entry index. The
+  middleware still does no I/O, starts no task and awaits only the next handler.
 
 ## Decision order
 
@@ -127,11 +132,14 @@ First match wins (`rules.decide`, plus row 1 in the middleware):
 
 1. Supervisor unix socket (HA's `is_supervisor_unix_socket_request`) → allow.
 2. Local (HA's `is_local`) or trusted network → allow.
-3. Unlock path `/api/ha_firewall/unlock/…` → allow (handled by the unlock view).
-4. IP has an unexpired unlock grant → allow.
-5. Login lock on and login path → 403.
-6. Country filter on, database loaded, country not allowed or unknown → 403, unless the client is identified and its AS number (ASN database loaded) is on the AS allowlist → allow.
-7. Otherwise allow.
+3. Unlock path `/api/ha_firewall/unlock/…` → allow (handled by the unlock view). This row is before every refusing rule, so the unlock path never appears in block records.
+4. Method filter on and the method is not one of GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS → 405 (`Rule.METHOD`), with `Allow` listing those seven methods in that order. The comparison is case-sensitive. Home Assistant's C parser delivers only llhttp's upper-case methods; the pure-Python parser upper-cases. A lower-case method passed straight to `decide` is refused.
+5. IP has an unexpired unlock grant → allow.
+6. Login lock on and login path → 403.
+7. Country filter on, database loaded, country not allowed or unknown → 403, unless the client is identified and its AS number (ASN database loaded) is on the AS allowlist → allow.
+8. Otherwise allow.
+
+**Method filter, verified on HA 2026.11.3 / aiohttp 3.14.5.** Every `HomeAssistantView` registers only GET, POST, DELETE, PUT, PATCH, HEAD and OPTIONS (`helpers/http.py` around the method tuple), including ingress (`components/hassio/ingress.py`). The only `*` route in core is the separate HTTP→HTTPS redirect application (`components/http/server.py`). aiohttp resolves the route before middlewares run, so for any other method its 405 or 404 handler is already selected. The firewall is the innermost middleware: it replaces that response with its own and records the block. Home Assistant's auth middleware is outer and has already run. The C parser rejects method tokens outside llhttp's table (for example `TRACK`, `FOO`, and lower-case names) with 400 before any middleware, so those requests are never seen here. The filter's value is the block log, the sensor and the events, plus coverage of a custom integration that registers a `*` route. There is no ingress exemption: ingress itself only registers the seven methods.
 
 IPv4-mapped IPv6 addresses are normalised for policy. A missing/unparseable remote
 is an *unidentified client*: never trusted, never unlocked, unknown country.
@@ -140,7 +148,7 @@ is an *unidentified client*: never trusted, never unlocked, unknown country.
 HA's forwarded middleware takes the right-most *untrusted* `X-Forwarded-For`
 entry as `request.remote`. With a pass-through proxy (or too wide
 `trusted_proxies`) a client sending `X-Forwarded-For: 8.8.8.8, 10.0.0.1` became
-`10.0.0.1` — local — and bypassed both rules. A local/trusted `request.remote`
+`10.0.0.1` — local — and bypassed the rules. A local/trusted `request.remote`
 is therefore only believed when **every** entry of the raw `X-Forwarded-For`
 chain is local/trusted too; otherwise the client is unidentified. Legitimate
 setups are unaffected: an appending proxy puts the real client right-most (a LAN
@@ -163,7 +171,7 @@ only when the client is identified, the AS allowlist is non-empty, an ASN lookup
 available and the looked-up number is on the allowlist. If the ASN database is not
 loaded nothing is exempted (the country filter behaves as before). The ASN lookup runs
 only in that would-block case, so it never affects allowed countries or an empty
-allowlist, and never the login lock (row 5 precedes row 6, so a login path from an
+allowlist, and never the login lock (row 6 precedes row 7, so a login path from an
 allowlisted AS is still blocked).
 
 ## TOTP unlock
@@ -240,147 +248,130 @@ allowlisted AS is still blocked).
 
 ## Configuration lifecycle
 
-- Options are applied **in place** (a new immutable `FirewallSettings` assigned in
-  one statement) — no reload, enforcement never pauses, grants keep their expiry.
-  Invalid options (also type errors from API writes) keep the previous settings.
-- **Setup never fails open on bad options** (review #14): if `build_settings`
-  rejects the stored options, `build_safe_settings` is used — unusable trusted
-  networks are dropped, an unusable country list falls back to the default, an
-  unusable duration to 60 minutes — and the hook is still installed.
-- **Provisional runtime.** A first setup (no runtime in `hass.data`) publishes a
-  provisional `FirewallRuntime` (settings from the stored options, rule switches
-  on, block log off, GeoIP not yet loaded) and installs the hook *before its first await*. The login
-  lock therefore holds while the GeoIP database and the unlock manager load, and
-  keeps holding if the setup then fails (`SETUP_ERROR`). The final runtime replaces
-  it in the publication turn and takes over its stats; the sensor still adds the
-  persisted count. A reload is unchanged (the old runtime enforces until the
-  publication turn); a teardown still removes the runtime (disable = allow).
+One `FirewallRuntime` lives in `hass.data[DOMAIN]` for the whole process. It is
+created on the first setup, before that setup's first `await`, and it is never
+replaced or removed. The request middleware calls `runtime.active(hass)` on every
+request: the state plus the one enabled `ha_firewall` config entry, or `None`
+(allow) when there is no state or no enabled entry. `single_config_entry` means
+at most one such entry. Enforcement therefore stops at the moment of a disable
+or removal, because Home Assistant updates `disabled_by` and drops the entry
+from its in-memory index before it awaits the integration.
+
+- Options are applied **in place** by one process-lifetime
+  `SIGNAL_CONFIG_ENTRY_CHANGED` listener (never removed): a new immutable
+  `FirewallSettings` is assigned in one statement, with no reload, so enforcement
+  never pauses and grants keep their expiry. The listener ignores other domains,
+  ignored entries (`source=ignore`) and changes other than `ADDED`/`UPDATED`.
+  Invalid options (any exception from `build_settings`, including type errors
+  from API writes) keep the previous settings.
+- **Setup never fails open on bad options** (review #14, and non-`ValueError`
+  failures such as `OverflowError` on `unlock_minutes: 1e400`): `_settings_from`
+  catches `Exception` and uses `build_safe_settings` — unusable trusted networks
+  are dropped, an unusable country list falls back to the default, an unusable
+  duration to 60 minutes, an unusable AS list to no exemptions — and the hook is
+  still installed. `rules.clamp_minutes` itself is unchanged and still raises.
+- **State before the first await.** The first setup creates the runtime
+  (settings from the stored options, rule switches on, block log off, GeoIP not
+  yet loaded), stores it, and installs the hook before its first `await`. The
+  login lock therefore holds while the GeoIP database and the unlock manager
+  load, and keeps holding if that setup then fails (`SETUP_ERROR`). A reload or
+  a later entry reuses the same object: settings are derived again, the blocked
+  count is rolled to today, and the hook install is idempotent. There is no
+  second runtime and no publication turn.
 - `unlock_minutes` is clamped to 5–1440 server-side (flow, setup, grant time;
   review #15); the selector only limits the UI.
 - `async_migrate_entry` accepts version 1 and refuses newer versions (downgrade).
   A missing `enrolled_counter` falls back to the current time step, so only codes
   newer than setup are accepted (review #23).
-- **One database object per kind per process** (registry; review #9 generalised):
-  both `GeoIPDatabase` objects (country and ASN) live in a process-wide registry
-  `hass.data[ha_firewall_geoip_databases]` keyed by kind. `async_setup_entry`
-  gets-or-creates each (creation does no I/O) and attaches it to the runtime as
-  `rt.geoip` / `rt.asn_db`; it never creates a second object of a kind while one
-  exists — not on reload, not after teardown (disable/remove) → setup. Teardown
-  `close()`s the objects but leaves them in the registry, so any still-running
-  database-owned work and any later work serialise on the same per-instance lock and
-  can never write the same destination, temp or meta file concurrently. A loaded
-  database is therefore reused by the successor runtime instead of being re-read from
-  disk, so a deleted or damaged file cannot switch the country filter off on reload;
-  only a validated download replaces it.
-- **Settings published before any await** (R5/R7.3): `_async_options_updated` assigns
-  `rt.settings = build_settings(entry.options)` as its first action, with **no `await`
-  between reading the options and publishing** (and closes the ASN reader synchronously
-  if the new list is empty); setup likewise builds the settings it publishes from
-  `entry.options` re-read **in the same event-loop turn as `hass.data[DOMAIN] =
-  runtime`** (after its last preceding await), so no options change between building
-  and publishing is missed. Invalid options keep the previous settings.
-- **Options listener tied to the enforcing runtime, not to one setup** (R7.7): the
-  options update listener is registered once per ownership lifetime, at the start of
-  `async_setup_entry` (before any await) when `ha_firewall_options_listener` is
-  absent, on the entry of that setup. An ordinary reload leaves it in place. Final
-  teardown removes it, and the next setup registers it again on that setup's entry.
-  Because HA keeps `entry.update_listeners` across an ordinary reload, an options
-  change during a reload — while the old runtime still enforces, or after a failed
-  replacement setup — is applied immediately to whichever runtime `hass.data[DOMAIN]`
-  holds.
-- **ASN observer tied to the registry object, not to one setup**: one swap/close
-  listener is registered on the process-wide ASN database once per ownership
-  lifetime, at the start of `async_setup_entry` (before any await) when
-  `ha_firewall_asn_listener` is absent. An ordinary reload leaves it in place. Final
-  teardown removes it, and the next setup registers a fresh listener on that same
-  registry object. The listener does not store an entry id; on notification, when a
-  runtime is in `hass.data`, it re-evaluates the ASN issues against that runtime,
-  including a swap that finishes during a reload or after a failed replacement
-  setup. The country database listener stays entry-scoped (`entry.async_on_unload`).
-- **Database-owned, race-safe work** (R7.5/R7.6): `GeoIPDatabase` serialises
-  `async_load`/`async_update` per instance under an `asyncio.Lock`, and the work runs
-  as a database-owned background task awaited through `asyncio.shield`, so cancelling
-  a caller (HA cancelling entry tasks on unload) never cancels the work, never
-  releases the lock while an executor job is still writing, and never strands an
-  opened reader. Each call captures a generation at call time and re-checks it after
-  acquiring the lock, before every HTTP attempt (including the previous-month
-  fallback) and after the executor job. An update also re-checks after the download
-  and before submitting the install. A changed generation returns at each of those
-  checks that runs before a fetch or before an install is submitted, so work that
-  has not started — including a call still queued on the lock — neither fetches nor
-  installs. The checks do not cancel a fetch already in progress or an install
-  callback already handed to the executor. That callback can still `os.replace` the
-  database file and write the month metadata. After any executor job already
-  submitted, a changed generation closes the reader the job returned and does not
-  swap that reader in. `close()` bumps the generation, drops the reader and clears
-  the cache.
-- **ASN load follows the allowlist; sync re-checks the current runtime** (R7.2/R7.4):
-  the ASN reader is loaded only while `allowed_asns` is non-empty; the sync task reads
-  the **current** runtime after every await, closes the reader only when the current
-  list is empty, and never closes it merely because the runtime object changed (the
-  object is shared with the successor runtime). An exception caught by the sync
-  task is logged as one warning naming the exception type and does not itself
-  close the reader. A reader that is already loaded stays loaded.
-  `asn_database_unavailable` is raised only while the allowlist is non-empty and
-  the reader is not loaded, so a failure before any reader is loaded exempts
-  nobody.
-- **Hosting-ASN advisory** (R9): when `allowed_asns` contains a number from the
-  built-in `HOSTING_ASNS` table a `hosting_asn_allowed` Repairs warning lists the
-  matches (`AS16509 (Amazon AWS), AS24940 (Hetzner)`, sorted by number and `", "`
-  joined), re-evaluated at setup and on every options change. It is advisory only:
-  saving such an option is not refused, the table lists recognised providers only, and
-  the absence of a warning says nothing about whether a network hosts third parties.
-- **Reload gap**: unloading an enabled entry leaves the last runtime in `hass.data`,
-  so the firewall keeps enforcing during a reload and after that unload, including
-  while the entry stays enabled and `NOT_LOADED`. The runtime is removed by the
-  direct teardown paths or by the owner watch, below.
-- **Final teardown is synchronous** (`_teardown_shared_state`): one event-loop turn
-  removes the options listener, the ASN observer and the owner watch, drops the
-  runtime, closes every database in `hass.data[ha_firewall_geoip_databases]` (also
-  when no runtime was published; the objects stay registered and `close()` bumps the
-  generation), drops the unlock manager, and deletes the Repairs issues
-  `geoip_unavailable`, `hook_failed`, `login_attempts_threshold_disabled`,
-  `asn_database_unavailable` and `hosting_asn_allowed`. A later call is a no-op once
-  the runtime, the unlock manager and those three listeners are gone. The only
-  deferred step is retiring the manager that call returned. That retirement does not
-  touch shared state, so a successor setup keeps its own runtime, manager, listeners
-  and issues.
-- **Direct teardown paths, separate from the owner watch**: `async_unload_entry`
-  runs this teardown only after `async_unload_platforms` succeeds and `disabled_by`
-  is set, then awaits retirement of the manager the synchronous step returned.
-  Pinned Home Assistant 2026.10.4 has already set `UNLOAD_IN_PROGRESS` before it
-  calls `async_unload_entry`, and it sets `NOT_LOADED` only after that call returns
-  successfully. If the platform unload fails, or the entry is not disabled, this
-  hook leaves the runtime in place. `async_remove_entry` runs the same teardown
-  directly and awaits the same retirement, then deletes the unlock record. Neither
-  hook uses the owner-watch predicate.
-- **Owner watch**: one registration per ownership lifetime, together with the other
-  two listeners above, when `ha_firewall_entry_changed` is absent at the start of
-  `async_setup_entry` (before any await). It stores the entry id of that setup;
-  its remover is `hass.data[ha_firewall_entry_changed]`. An ordinary reload leaves
-  it in place. Final teardown removes the key, and the next setup registers a fresh
-  watch that stores the entry id of the entry that setup is loading. The watch runs
-  the synchronous teardown when the stored entry is gone, or when `disabled_by` is
-  set and the state is `NOT_LOADED`, and then schedules retirement of the returned
-  manager (it does not await it). Pinned Home Assistant 2026.10.4 does not call
-  `async_unload_entry` for a recoverable state other than `LOADED` or `NOT_LOADED`
-  (`SETUP_ERROR` and `SETUP_RETRY`): it sets `NOT_LOADED` and sends
-  `SIGNAL_CONFIG_ENTRY_CHANGED`, which is how disabling a `SETUP_ERROR` entry
-  reaches this watch. `async_unload` of an entry that is already `NOT_LOADED`
-  returns immediately, with no config-entry signal and without
-  `async_unload_entry`, so disabling an entry that was unloaded while it was still
-  enabled reaches teardown through the registry updates or the one-minute check
-  described next. The watch is woken when `SIGNAL_CONFIG_ENTRY_CHANGED` names the
-  stored entry, when an entity or device registry update has action `update` and
-  `disabled_by` in `changes`, or every minute (`OWNER_CHECK_INTERVAL`, cancelled
-  on shutdown). Those signals only run the predicate above, so an enabled
-  `NOT_LOADED` entry keeps enforcing. When no registry update arrives, the next
-  one-minute check still runs the predicate; until then the old runtime keeps
-  enforcing. The request path does not consult the watch.
-- The blocked-today count lives in runtime stats, is carried over across same-day
-  reloads, restored on startup only if `last_reset_date` is today, and flushed on
-  `EVENT_HOMEASSISTANT_STOP`. Because HA's restore-state dump may run before that
-  flush, the sensor also stores its counters as restore *extra data*.
+- **One database object per kind, owned by the state:** `async_setup_entry`
+  constructs the country `GeoIPDatabase`, the ASN `GeoIPDatabase` and the one
+  `BlockLog` when it creates the state (no I/O, no thread). Every later setup
+  reuses those same objects. `close()` bumps the generation so in-flight
+  database work cannot swap a reader in afterwards; a later setup loads the same
+  object again. A loaded database is therefore reused instead of being re-read
+  from disk, so a deleted or damaged file cannot switch the country filter off
+  on reload; only a validated download replaces it.
+- **Settings published before any await:** the change listener assigns
+  `rt.settings = build_settings(entry.options)` synchronously, and setup derives
+  settings in the same turn as it creates or reuses the state. An options change
+  during a reload gap or after a failed setup is applied to the live state
+  immediately. Invalid options keep the previous settings.
+- **ASN observer on the state object:** one swap/close listener is registered on
+  `rt.asn_db` when the state is created and is never removed. On notification,
+  when `active(hass)` is not `None`, it re-evaluates the ASN issues, including a
+  swap that finishes during a reload or after a failed setup. The country
+  database listener stays entry-scoped (`entry.async_on_unload`).
+- **Database-owned, race-safe work** (unchanged, in `geoip.py`): `GeoIPDatabase`
+  serialises `async_load`/`async_update` per instance under an `asyncio.Lock`,
+  and the work runs as a database-owned background task awaited through
+  `asyncio.shield`, so cancelling a caller never cancels the work, never
+  releases the lock while an executor job is still writing, and never strands
+  an opened reader. Each call captures a generation at call time and re-checks
+  it after acquiring the lock, before every HTTP attempt (including the
+  previous-month fallback) and after the executor job. An update also re-checks
+  after the download and before submitting the install. A changed generation
+  returns at each of those checks that runs before a fetch or before an install
+  is submitted, so work that has not started — including a call still queued on
+  the lock — neither fetches nor installs. The checks do not cancel a fetch
+  already in progress or an install callback already handed to the executor.
+  That callback can still `os.replace` the database file and write the month
+  metadata. After any executor job already submitted, a changed generation
+  closes the reader the job returned and does not swap that reader in.
+  `close()` bumps the generation, drops the reader and clears the cache.
+- **ASN load follows the allowlist:** the ASN reader is loaded only while
+  `allowed_asns` is non-empty. The sync task returns immediately when
+  `active(hass)` is `None`, and after every await it closes the reader when the
+  list is now empty. An exception is logged as one warning naming the exception
+  type and does not itself close the reader. A reader that is already loaded
+  stays loaded. `asn_database_unavailable` is raised only while an enabled entry
+  has a non-empty allowlist and the reader is not loaded.
+- **Hosting-ASN advisory:** when `allowed_asns` contains a number from the
+  built-in `HOSTING_ASNS` table, a `hosting_asn_allowed` Repairs warning lists
+  the matches (`AS16509 (Amazon AWS), AS24940 (Hetzner)`, sorted by number and
+  `", "` joined), re-evaluated at setup and on every options change. It is
+  advisory only: saving such an option is not refused, the table lists
+  recognised providers only, and the absence of a warning says nothing about
+  whether a network hosts third parties.
+- **Reload gap:** unloading an enabled entry leaves the state in place, so the
+  firewall keeps enforcing during a reload and while the entry stays enabled
+  and `NOT_LOADED`. Entry-scoped listeners and timers go with the unload; the
+  state, the readers and the block log do not.
+- **End of lifetime** (`end_lifetime`, synchronous, idempotent, not gated):
+  resets the rule switches to their defaults and the settings to the strict
+  defaults (so a successor entry is never judged with a removed entry's trust),
+  replaces the blocked-today stats and clears the "already restored" flag, stops
+  the block log, closes both readers, deletes the Repairs issues, and pops the
+  unlock manager into `rt.retiring` (a task that revokes every grant). The state
+  object stays. Callers that can await then await `rt.retiring`.
+  `_async_get_manager` awaits a pending retirement before it loads a new manager,
+  so a successor never shares the manager that is being retired.
+- **Where the lifetime ends.** Home Assistant dispatches `disabled_by` before it
+  unloads, and the sensor's restore data is captured when the platform unload
+  removes the entity. The lifetime is therefore ended only where no unload of
+  this lifetime will follow: after `async_unload_platforms` succeeds on a
+  disabled entry, on removal, and from the change listener when a disabled
+  entry's state is not `LOADED`, `SETUP_IN_PROGRESS` or `UNLOAD_IN_PROGRESS`
+  (`NOT_LOADED`, `SETUP_ERROR`, `SETUP_RETRY`, `MIGRATION_ERROR`,
+  `FAILED_UNLOAD`). A disable during a running setup is cleaned up by the
+  unload that follows, or by the listener when that setup fails. Removal with
+  no state in this process only deletes the unlock record. Background work
+  (ASN sync, the daily update, the issue observers) returns without loading or
+  touching issues when `active(hass)` is `None`.
+- **Switches.** Each switch sets `_attached` only after it has been added, and
+  clears it in `async_will_remove_from_hass`. `_set` (including restore) does
+  nothing unless the entity is attached and `active(hass)` is not `None`, so an
+  entity left over from a reload cannot change the shared flags or the writer.
+  Restore runs after the entity is attached, so it is not dropped.
+- The blocked-today count lives on the state's `BlockStats`. `roll_over(today)`
+  resets it when the stored day is not `today` (the day argument, not a fresh
+  read of the clock). Setup rolls over before its awaits and again after them;
+  `record()` rolls over before it counts; the midnight timer rolls over with
+  the callback's local date and does not reset a day that a block already
+  rolled. The sensor restores the persisted count once per lifetime
+  (`stats_restored`), adding it to blocks already counted, and only when the
+  stored day is today. A disable ends the lifetime after the sensor has stored
+  that extra data, so a same-day re-enable shows the same count. The sensor
+  flushes on `EVENT_HOMEASSISTANT_STOP`.
 
 ## GeoIP and ASN databases
 
@@ -440,6 +431,17 @@ path.
   logs the URL).
 - 2026.12: `util.network.is_local` treats all of `fc00::/7` as local (was
   `fd00::/8`), so the login lock and country filter inherit that wider range.
+- Checked in the cached 2026.10.4 wheel
+  (`config_entries.py`): `async_set_disabled_by` does **not** dispatch
+  `SIGNAL_CONFIG_ENTRY_CHANGED` (only `async_update_entry` and state changes
+  do). On 2026.10.x a disable of a `LOADED` entry is cleaned up by
+  `async_unload_entry`, a disable of a `SETUP_ERROR` entry by the listener on
+  the following `NOT_LOADED` state change, and a disable of an entry that is
+  already enabled-`NOT_LOADED`, `FAILED_UNLOAD` or `MIGRATION_ERROR` is not
+  cleaned up until removal or restart. Enforcement still stops immediately,
+  because the middleware's enabled-entry check does not depend on that signal.
+  Home Assistant 2026.11.3 does dispatch from `async_set_disabled_by`, so the
+  listener runs the cleanup at once in those states. See "Known limitations".
 - `homeassistant.helpers.http` logs every view path at DEBUG (including the unlock
   path); `aiohttp.access` logs request lines at INFO when enabled.
 
@@ -475,8 +477,10 @@ path.
   and leaves `active` false, so it cannot prevent `install_hook`. Accepting
   lines follows the `log_blocked` switch (`FirewallRuntime.log_blocked`, a
   runtime flag like the rule switches, not a setting; `sync_block_log` on toggle
-  and restore, flag copied across reloads; a switch whose runtime is no longer
-  `hass.data[DOMAIN]` writes only its own flag and never touches the shared writer); teardown calls `stop()`. It was an
+  and restore, the flag lives on the process-wide state and survives reloads;
+  a switch that is no longer attached,
+  or that runs while no entry is enabled, does not write the flag and does not
+  start or stop the shared writer); `end_lifetime` calls `stop()`. It was an
   option in earlier builds: setup seeds the flag from a stored `log_blocked`
   option (only a literal `true` turns it on) and removes the option once. There is at most **one** writer
   thread: `stop()` only queues a sentinel, and a `start()` while the old thread
@@ -492,7 +496,8 @@ path.
   The address goes through `sanitize` too (in the hook, so also for the HA log,
   the event and the sensor): an IPv6 scope id (`%...`) is free text that
   `ipaddress` and HA's forwarded middleware keep verbatim. The unlock path can
-  never appear: `decide` allows it before any rule.
+  never appear: `decide` allows it (row 3) before the method rule (row 4) and
+  before every other refusing rule.
 
 ## Secrets at rest
 
@@ -527,8 +532,24 @@ unlock after possible exposure. The replay record holds only `sha256(secret)[:16
 - The compressed database download is buffered in memory (≤ 64 MiB).
 - Startup window: the HTTP server starts in bootstrap stage 0 (with `frontend`),
   custom integrations in stage 2. Before `async_setup_entry` runs nothing is
-  enforced; from its first event-loop turn the provisional runtime enforces (see
+  enforced; from its first event-loop turn the process-wide state enforces (see
   "Configuration lifecycle"). Recovery/safe mode never load the integration.
+- Disabling the entry while its platform unload fails turns enforcement off.
+  Previously the previous runtime kept enforcing.
+- On Home Assistant 2026.10.x, disabling an entry that is already
+  enabled-`NOT_LOADED` (only reachable by unloading an enabled entry without
+  reloading it) stops enforcement immediately, but the cleanup runs only at
+  removal: an unexpired unlock grant from before the disable is valid again
+  after a re-enable until its own expiry; switch flags are restored from their
+  last state as usual. Likewise on 2026.10.x, disabling an entry that is already
+  `FAILED_UNLOAD` or `MIGRATION_ERROR` (Home Assistant's reload then raises and
+  no state changes) stops enforcement immediately and leaves the cleanup to
+  removal or restart. On Home Assistant 2026.11 and newer the change listener
+  runs the cleanup immediately in these cases. See "Version pitfalls".
+- Stored options whose `unlock_minutes` raises something other than
+  `ValueError` (for example `OverflowError` for `1e400`) used to prevent the
+  firewall from starting. Setup now falls back to 60 minutes and still installs
+  the hook. The options flow cannot store such a value.
 - GeoIP download: the final URL must be https; an http intermediate redirect hop
   followed by an https final hop is not detected (redirects are still followed).
 - Out of scope, recorded from the 2026-11-30 review (functional changes): redacting

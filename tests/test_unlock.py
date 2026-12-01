@@ -10,6 +10,7 @@ import logging
 from pathlib import Path
 import shutil
 import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from homeassistant.components.http.ban import (
@@ -22,10 +23,11 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
 from homeassistant.util.file import WriteError
-from pytest_homeassistant.common import async_capture_events
+from pytest_homeassistant.common import MockConfigEntry, async_capture_events
 import pyotp
 import pytest
 
+from custom_components.ha_firewall.blocklog import BlockLog
 from custom_components.ha_firewall.const import (
     DOMAIN,
     EVENT_UNLOCKED,
@@ -243,8 +245,12 @@ async def _setup(
     assert await async_setup_component(hass, "http", {"http": conf})
     await hass.async_block_till_done()
     rt = FirewallRuntime(
-        entry_id="entry", settings=FirewallSettings(frozenset({"NL"}), (), 60)
+        settings=FirewallSettings(frozenset({"NL"}), (), 60),
+        geoip=SimpleNamespace(loaded=False, lookup=lambda _ip: None, close=lambda: None),
+        asn_db=SimpleNamespace(loaded=False, lookup=lambda _ip: None, close=lambda: None),
+        block_log=BlockLog(Path(hass.config.path("ha_firewall", "blocked.log"))),
     )
+    MockConfigEntry(domain=DOMAIN).add_to_hass(hass)
     mgr = UnlockManager(
         hass,
         unlock_id=UID,

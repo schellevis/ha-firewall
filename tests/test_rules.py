@@ -24,7 +24,7 @@ from custom_components.ha_firewall.rules import (
 
 def run(remote, path="/", *, trusted=(), unlocked=(), login_lock=True,
         country_filter=True, countries=None, allowed=frozenset({"NL"}),
-        use_lookup=True):
+        use_lookup=True, method="GET", method_filter=False):
     consulted = []
 
     def is_unlocked(ip):
@@ -38,6 +38,7 @@ def run(remote, path="/", *, trusted=(), unlocked=(), login_lock=True,
         remote=remote, path=path, trusted=list(trusted), is_unlocked=is_unlocked,
         login_lock=login_lock, country_filter=country_filter,
         lookup_country=lookup, allowed_countries=allowed,
+        method=method, method_filter=method_filter,
     )
     return d, consulted
 
@@ -562,3 +563,61 @@ def test_check_asn_unknown() -> None:
     result = _asn_check("203.0.113.5", lookup_returns=False)
     assert result.asn is None
     assert result.asn_allowed is None
+
+
+# --- method filter (row 4, after the unlock path) ---------------------------
+
+
+@pytest.mark.parametrize(
+    "method", ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+)
+def test_method_filter_allows_the_seven_methods(method: str) -> None:
+    """A public allowed-country client may use the seven registered methods."""
+    d, _ = run("8.8.8.8", method=method, method_filter=True, countries=C)
+    assert d.allowed and d.rule is None
+
+
+@pytest.mark.parametrize(
+    "method", ["TRACE", "TRACK", "CONNECT", "PROPFIND", "MKCOL", "FOO", "get"]
+)
+def test_method_filter_refuses_other_methods(method: str) -> None:
+    """Other methods, including lower case, are refused for a public client."""
+    d, _ = run("8.8.8.8", method=method, method_filter=True, countries=C)
+    assert d == Decision(False, Rule.METHOD)
+
+
+def test_method_filter_allows_local_and_trusted() -> None:
+    """Local and trusted clients are allowed before the method row."""
+    d, _ = run(
+        "192.168.1.10", method="PROPFIND", method_filter=True,
+        countries={"192.168.1.10": "US"},
+    )
+    assert d.allowed and d.rule is None
+    nets = parse_networks(["1.1.1.1/32"])
+    d, _ = run(
+        "1.1.1.1", method="TRACE", method_filter=True, trusted=nets, countries=C,
+    )
+    assert d.allowed and d.rule is None
+
+
+def test_method_filter_refuses_unlocked_client() -> None:
+    """An unlock grant is row 5, so it does not bypass the method filter."""
+    d, _ = run(
+        "8.8.8.8", method="PROPFIND", method_filter=True,
+        unlocked={ip_address("8.8.8.8")}, countries=C,
+    )
+    assert d == Decision(False, Rule.METHOD)
+
+
+def test_method_filter_off_allows_other_methods() -> None:
+    d, _ = run("8.8.8.8", method="PROPFIND", method_filter=False, countries=C)
+    assert d.allowed and d.rule is None
+
+
+def test_unlock_path_precedes_method_filter() -> None:
+    """PROPFIND on the unlock path is allowed (row 3 before row 4)."""
+    d, _ = run(
+        "8.8.8.8", "/api/ha_firewall/unlock/x",
+        method="PROPFIND", method_filter=True, countries=C,
+    )
+    assert d.allowed and d.rule is None
