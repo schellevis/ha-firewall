@@ -147,8 +147,10 @@ the blocked-today sensor exactly like `login`/`country`. Block log example:
 2026-12-01T09:41:00+01:00 banned 34.77.83.204 BE GET /.git/index
 ```
 
-**Installation.** `install_hook` installs the observer once per process
-(own `hass.data` key), only when `KEY_BAN_MANAGER` is in the app. Placement is
+**Installation.** A separate `install_ban_observer(hass) -> bool` (called by
+`async_setup_entry` right after `install_hook`) installs the observer once per
+process (own `hass.data` key), only when `KEY_BAN_MANAGER` is in the app;
+`install_hook` itself is unchanged. Placement is
 computed and validated **before** mutating:
 
 - frozen app: in `_middlewares_handlers` (element 0 innermost) insert at
@@ -160,8 +162,9 @@ computed and validated **before** mutating:
 If `ban_middleware` or `forwarded_middleware` is not found in the expected
 order, the observer is not installed, an error is logged and the Repairs issue
 `ban_observer_failed` is raised; the firewall itself is unaffected.
-`hook_order_ok` is extended: when `ban_middleware` is present, the observer
-must sit inside `forwarded` and outside `ban`, else `ban_observer_failed`.
+A separate `ban_observer_ok(hass) -> bool` checks the order: true when there is
+no `ban_middleware`; otherwise the observer must sit inside `forwarded` and
+outside `ban`, else `ban_observer_failed`.
 Every reload retries a failed observer install (like the firewall hook).
 
 ## 5. Switch, Repairs, strings
