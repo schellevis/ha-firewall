@@ -28,8 +28,6 @@ class FirewallSettings:
     trusted: tuple[IPNetwork, ...]
     unlock_minutes: int
     allowed_asns: frozenset[int] = frozenset()
-    # Opt-in: write every blocked request to the block log file.
-    log_blocked: bool = False
 
 
 @dataclass
@@ -129,13 +127,24 @@ class FirewallRuntime:
     settings: FirewallSettings
     login_lock: bool = True
     country_filter: bool = True
+    # Opt-in (switch): write every blocked request to the block log file.
+    log_blocked: bool = False
     geoip: GeoIPDatabase | None = None
     # Always set by async_setup_entry (one object per process, see __init__).
     asn_db: GeoIPDatabase[AsnInfo] | None = None
     stats: BlockStats = field(default_factory=BlockStats)
-    # Process-wide writer; only active while `settings.log_blocked` is set.
+    # Process-wide writer; only active while `log_blocked` is set.
     block_log: BlockLog | None = None
     hook_installed: bool = True
     # True for the runtime a first setup publishes before its first await;
     # replaced by the final runtime in the setup's publication turn.
     provisional: bool = False
+
+    def sync_block_log(self) -> None:
+        """Run the block log writer exactly while `log_blocked` is on."""
+        if self.block_log is None:
+            return
+        if self.log_blocked:
+            self.block_log.start()
+        else:
+            self.block_log.stop()

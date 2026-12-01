@@ -79,7 +79,6 @@ async def test_user_step_defaults(hass: HomeAssistant) -> None:
         CONF_TRUSTED_NETWORKS: [],
         CONF_UNLOCK_MINUTES: 60,
         CONF_ALLOWED_ASNS: [],
-        CONF_LOG_BLOCKED: False,
     }
 
 
@@ -148,7 +147,6 @@ async def test_full_flow_creates_entry(hass: HomeAssistant) -> None:
         CONF_TRUSTED_NETWORKS: ["192.0.2.0/24"],
         CONF_UNLOCK_MINUTES: 30,
         CONF_ALLOWED_ASNS: [],
-        CONF_LOG_BLOCKED: False,
     }
     await hass.async_block_till_done()
     rt = hass.data[DOMAIN]
@@ -243,7 +241,6 @@ async def test_options_settings_in_place(hass: HomeAssistant) -> None:
         CONF_TRUSTED_NETWORKS: ["192.0.2.0/24"],
         CONF_UNLOCK_MINUTES: 30,
         CONF_ALLOWED_ASNS: [],
-        CONF_LOG_BLOCKED: False,
     }
     assert hass.data[DOMAIN] is rt
     assert rt.settings.allowed_countries == frozenset({"NL", "DE"})
@@ -289,36 +286,20 @@ async def test_settings_saves_allowed_asns(hass: HomeAssistant) -> None:
     assert entry.options[CONF_ALLOWED_ASNS] == [1136, 33915]
 
 
-async def test_settings_saves_log_blocked(hass: HomeAssistant) -> None:
-    """The block log option is saved and applied in place (writer started)."""
+async def test_settings_drops_former_log_blocked_option(hass: HomeAssistant) -> None:
+    """The block log is a switch now: the settings form neither shows nor saves it."""
     entry = await _entry(hass)
     rt = hass.data[DOMAIN]
-    assert rt.settings.log_blocked is False
-    assert rt.block_log.active is False
     result = await _open_settings(hass, entry)
+    assert CONF_LOG_BLOCKED not in {str(k) for k in result["data_schema"].schema}
     result = await hass.config_entries.options.async_configure(
-        result["flow_id"], {**USER_INPUT, CONF_LOG_BLOCKED: True}
+        result["flow_id"], USER_INPUT
     )
     await hass.async_block_till_done()
     assert result["type"] is FlowResultType.CREATE_ENTRY
-    assert entry.options[CONF_LOG_BLOCKED] is True
-    assert hass.data[DOMAIN] is rt
-    assert rt.settings.log_blocked is True
-    assert rt.block_log.active is True
-    thread = rt.block_log._thread
-    assert thread is not None
-
-    result = await _open_settings(hass, entry)
-    defaults = {str(k): k.default() for k in result["data_schema"].schema}
-    assert defaults[CONF_LOG_BLOCKED] is True
-    await hass.config_entries.options.async_configure(
-        result["flow_id"], {**USER_INPUT, CONF_LOG_BLOCKED: False}
-    )
-    await hass.async_block_till_done()
-    assert rt.settings.log_blocked is False
+    assert CONF_LOG_BLOCKED not in entry.options
+    assert rt.log_blocked is False
     assert rt.block_log.active is False
-    thread.join(5)
-    assert not thread.is_alive()
 
 
 async def test_settings_invalid_asn(hass: HomeAssistant) -> None:

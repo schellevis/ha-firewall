@@ -7,7 +7,8 @@ Instructions for automated agents and contributors working in this repository.
 A Home Assistant custom integration, domain `ha_firewall`, that filters HTTP
 requests to Home Assistant's own aiohttp web server: a login lock (login flow
 reachable only from local/trusted/unlocked IPs), a country filter, emergency
-TOTP unlock via a secret URL, two switches and a blocked-requests sensor. See
+TOTP unlock via a secret URL, three switches (login lock, country filter,
+blocked-requests file) and a blocked-requests sensor. See
 `README.md` for user-facing behaviour, the trust boundary and limitations.
 
 ## Repository layout
@@ -21,7 +22,7 @@ TOTP unlock via a secret URL, two switches and a blocked-requests sensor. See
   - `blocklog.py` — the opt-in blocked-requests log file (`BlockLog`): bounded queue filled by the middleware, rotating file written by a daemon thread.
   - `geoip.py` — DB-IP Lite MMDB download, validation, atomic swap and cached lookup for the country and ASN databases (`DatabaseKind`). `lookup` returns `None` instead of raising on a corrupt record (`InvalidDatabaseError`, `RecursionError`) and when a country code is not two ASCII letters. A download is rejected when the final URL scheme is not `https`; an http intermediate redirect hop followed by an https final hop is not detected.
   - `config_flow.py` — config + options flows (settings and TOTP enrollment/reset).
-  - `switch.py`, `sensor.py` — the two switches and the blocked-today sensor.
+  - `switch.py`, `sensor.py` — the three switches (`BlockLogSwitch` also starts/stops the block log writer) and the blocked-today sensor.
   - `__init__.py` — integration setup/unload/remove wiring.
   - `strings.json`, `translations/en.json`, `translations/nl.json` — UI strings.
   - `manifest.json` — integration manifest (`single_config_entry: true`, `config_flow: true`). `dependencies` is `http` only; there is no `after_dependencies` (setup does not wait for `cloud`).
@@ -74,9 +75,9 @@ Do not add network access to tests: the GeoIP download is exercised via the
   continues uninterrupted on options changes; options are applied in place (no
   reload).
 - A first setup with no runtime in `hass.data` publishes a provisional
-  `FirewallRuntime` (`provisional=True`, settings from the stored options, both
-  switches on) and calls `install_hook` before its first `await`. If that setup
-  then fails, the provisional runtime stays and the login lock keeps enforcing.
+  `FirewallRuntime` (`provisional=True`, settings from the stored options, both rule
+  switches on, block log off) and calls `install_hook` before its first
+  `await`. If that setup then fails, the provisional runtime stays and the login lock keeps enforcing.
   A reload does not publish a provisional runtime.
 - Log hygiene (security-critical): never log the unlock id, unlock path, TOTP
   code, secret or `User-Agent`, and never trigger reverse DNS. Wrong codes on

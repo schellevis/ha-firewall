@@ -285,7 +285,8 @@ async def test_hook_logs_every_block_only_when_opted_in(
     log = BlockLog(path)
     log.start()
     hass.data[DOMAIN] = _runtime(
-        settings=FirewallSettings(frozenset({"NL"}), (), 60, log_blocked=enabled),
+        settings=FirewallSettings(frozenset({"NL"}), (), 60),
+        log_blocked=enabled,
         block_log=log,
     )
     assert install_hook(hass) is True
@@ -319,7 +320,8 @@ async def test_scoped_ipv6_address_is_sanitized(
     log = BlockLog(path)
     log.start()
     hass.data[DOMAIN] = _runtime(
-        settings=FirewallSettings(frozenset({"NL"}), (), 60, log_blocked=True),
+        settings=FirewallSettings(frozenset({"NL"}), (), 60),
+        log_blocked=True,
         geoip=FakeGeoIP({}),
         block_log=log,
     )
