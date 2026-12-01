@@ -605,6 +605,10 @@ class UnlockView(HomeAssistantView):
         hass, mgr, ip = resolved
         if mgr.limited(ip):  # cheap early exit; re-checked under the lock
             return _too_many()
+        # Cap the body here as well: HA applies `max_body_size` only from
+        # 2026.11; on 2026.10.x the general 16 MiB limit would apply. This is
+        # the same request attribute HA's own view wrapper sets.
+        request._client_max_size = UNLOCK_MAX_BODY_SIZE  # noqa: SLF001
         data = await request.post()
         code = data.get("code")
         if not isinstance(code, str):

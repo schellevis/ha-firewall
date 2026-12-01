@@ -894,3 +894,20 @@ async def test_unlock_body_limit(hass: HomeAssistant, hass_client_no_auth) -> No
     assert resp.status == 413
     assert not mgr._ip_failures
     assert _failed(hass) == 0
+
+
+async def test_unlock_body_limit_without_ha_view_support(
+    hass: HomeAssistant, hass_client_no_auth
+) -> None:
+    """The 64 KiB limit holds even where HA ignores `max_body_size` (2026.10.x).
+
+    `HomeAssistantView.max_body_size` only exists from HA 2026.11; on older
+    releases the view must still cap the body itself before parsing it.
+    """
+    _rt, mgr = await _setup(hass, threshold=1)
+    client = await hass_client_no_auth()
+    with patch.object(UnlockView, "max_body_size", None):
+        resp = await client.post(URL, data={"code": "1" * (70 * 1024)})
+    assert resp.status == 413
+    assert not mgr._ip_failures
+    assert _failed(hass) == 0

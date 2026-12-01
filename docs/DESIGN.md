@@ -476,7 +476,10 @@ unlock after possible exposure. The replay record holds only `sha256(secret)[:16
   (`404: Not Found`) otherwise (review #25); with a 256-bit id this is not a
   practical oracle. It identifies the client exactly like the firewall
   (`resolve_client`): an unidentified client gets 404 without any accounting.
-  Bodies are limited to 64 KiB, like HA's own unauthenticated auth views.
+  Bodies are limited to 64 KiB, like HA's own unauthenticated auth views. The
+  view sets `request._client_max_size` itself before parsing the form, because
+  `HomeAssistantView.max_body_size` is only honoured from HA 2026.11 (on 2026.10.x
+  the general 16 MiB limit would apply; found by the Docker e2e on 2026.10.4).
 - A pass-through reverse proxy (client `X-Forwarded-For` forwarded unchanged) lets
   a client claim any single address; only the forwarded-chain rule above is
   enforced (review #1).
