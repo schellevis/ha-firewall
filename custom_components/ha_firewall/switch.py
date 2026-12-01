@@ -13,6 +13,7 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
 from . import FirewallConfigEntry, device_info
+from .const import DOMAIN
 from .runtime import FirewallRuntime
 
 
@@ -119,6 +120,11 @@ class BlockLogSwitch(FirewallSwitch):
     """
 
     def _set(self, value: bool) -> None:
-        """Write the flag and run the writer exactly while it is on."""
+        """Write the flag and run the writer exactly while it is on.
+
+        The writer is process-wide: an entity whose runtime was replaced
+        (reload) or torn down must not start or stop it for its successor.
+        """
         super()._set(value)
-        self._runtime.sync_block_log()
+        if self.hass.data.get(DOMAIN) is self._runtime:
+            self._runtime.sync_block_log()

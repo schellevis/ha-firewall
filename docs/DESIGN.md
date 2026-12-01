@@ -475,7 +475,8 @@ path.
   and leaves `active` false, so it cannot prevent `install_hook`. Accepting
   lines follows the `log_blocked` switch (`FirewallRuntime.log_blocked`, a
   runtime flag like the rule switches, not a setting; `sync_block_log` on toggle
-  and restore, flag copied across reloads); teardown calls `stop()`. It was an
+  and restore, flag copied across reloads; a switch whose runtime is no longer
+  `hass.data[DOMAIN]` writes only its own flag and never touches the shared writer); teardown calls `stop()`. It was an
   option in earlier builds: setup seeds the flag from a stored `log_blocked`
   option (only a literal `true` turns it on) and removes the option once. There is at most **one** writer
   thread: `stop()` only queues a sentinel, and a `start()` while the old thread
