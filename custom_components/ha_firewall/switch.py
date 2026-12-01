@@ -29,6 +29,9 @@ async def async_setup_entry(
             FirewallSwitch(
                 entry, runtime, "country_filter", "country_filter", "mdi:earth"
             ),
+            BlockLogSwitch(
+                entry, runtime, "log_blocked", "log_blocked", "mdi:text-box-outline"
+            ),
         ]
     )
 
@@ -72,12 +75,16 @@ class FirewallSwitch(SwitchEntity, RestoreEntity):
         """Return True if the rule is active."""
         return bool(getattr(self._runtime, self._attribute))
 
+    def _set(self, value: bool) -> None:
+        """Write the flag to the runtime."""
+        setattr(self._runtime, self._attribute, value)
+
     async def async_added_to_hass(self) -> None:
         """Restore the previous on/off state."""
         await super().async_added_to_hass()
         last = await self.async_get_last_state()
         if last is not None and last.state in (STATE_ON, STATE_OFF):
-            setattr(self._runtime, self._attribute, last.state == STATE_ON)
+            self._set(last.state == STATE_ON)
 
     async def _async_require_admin(self) -> None:
         """Raise Unauthorized unless the calling user (if any) is an admin."""
@@ -95,11 +102,23 @@ class FirewallSwitch(SwitchEntity, RestoreEntity):
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Turn the rule on (admin only)."""
         await self._async_require_admin()
-        setattr(self._runtime, self._attribute, True)
+        self._set(True)
         self.async_write_ha_state()
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Turn the rule off (admin only)."""
         await self._async_require_admin()
-        setattr(self._runtime, self._attribute, False)
+        self._set(False)
         self.async_write_ha_state()
+
+
+class BlockLogSwitch(FirewallSwitch):
+    """Switch for the opt-in blocked-requests log file (off by default).
+
+    Starts or stops the writer thread together with the flag.
+    """
+
+    def _set(self, value: bool) -> None:
+        """Write the flag and run the writer exactly while it is on."""
+        super()._set(value)
+        self._runtime.sync_block_log()

@@ -83,6 +83,7 @@ FOREIGN_NL = "203.0.113.7"  # NL in the fake database
 START = "2026-11-29T12:00:10+00:00"
 LOGIN_LOCK = "switch.ha_firewall_login_lock"
 COUNTRY_FILTER = "switch.ha_firewall_country_filter"
+LOG_BLOCKED = "switch.ha_firewall_log_blocked_requests"
 BLOCKED = "sensor.ha_firewall_blocked_today"
 
 
@@ -209,6 +210,8 @@ async def test_setup_runtime_switches_sensor(hass: HomeAssistant) -> None:
     assert rt.login_lock and rt.country_filter
     assert hass.states.get(LOGIN_LOCK).state == STATE_ON
     assert hass.states.get(COUNTRY_FILTER).state == STATE_ON
+    assert hass.states.get(LOG_BLOCKED).state == STATE_OFF
+    assert rt.log_blocked is False and rt.block_log.active is False
     assert hass.states.get(BLOCKED).state == "0"
     assert hass.states.async_entity_ids("sensor") == [BLOCKED]
     attrs = hass.states.get(BLOCKED).attributes
@@ -280,7 +283,7 @@ async def test_switches_admin_only(
     assert rt.country_filter is True
 
     registry = er.async_get(hass)
-    for entity_id in (LOGIN_LOCK, COUNTRY_FILTER):
+    for entity_id in (LOGIN_LOCK, COUNTRY_FILTER, LOG_BLOCKED):
         assert registry.async_get(entity_id).entity_category is EntityCategory.CONFIG
 
 
@@ -1761,14 +1764,81 @@ def test_build_safe_settings_drops_invalid_asns() -> None:
     assert build_settings({}).allowed_asns == frozenset()
 
 
-def test_build_settings_log_blocked() -> None:
-    """Off by default; a non-boolean is invalid and falls back to off."""
-    assert build_settings({}).log_blocked is False
-    assert build_settings({CONF_LOG_BLOCKED: True}).log_blocked is True
-    with pytest.raises(ValueError, match="log_blocked"):
-        build_settings({CONF_LOG_BLOCKED: "yes"})
-    assert build_safe_settings({CONF_LOG_BLOCKED: "yes"}).log_blocked is False
-    assert build_safe_settings({CONF_LOG_BLOCKED: True}).log_blocked is True
+async def test_log_blocked_switch_runs_the_writer(
+    hass: HomeAssistant, hass_admin_user: MockUser
+) -> None:
+    """The switch starts and stops the writer in place; admin only."""
+    await _setup(hass)
+    rt = hass.data[DOMAIN]
+    log = rt.block_log
+    await hass.services.async_call(
+        "switch", "turn_on", {"entity_id": LOG_BLOCKED}, blocking=True
+    )
+    thread = log._thread
+    try:
+        assert rt.log_blocked is True and log.active
+        assert thread is not None
+        assert hass.states.get(LOG_BLOCKED).state == STATE_ON
+
+        user_group = await hass.auth.async_get_group(GROUP_ID_USER)
+        user = MockUser(groups=[user_group]).add_to_hass(hass)
+        with pytest.raises(Unauthorized):
+            await hass.services.async_call(
+                "switch",
+                "turn_off",
+                {"entity_id": LOG_BLOCKED},
+                blocking=True,
+                context=Context(user_id=user.id),
+            )
+        assert log.active
+
+        await hass.services.async_call(
+            "switch",
+            "turn_off",
+            {"entity_id": LOG_BLOCKED},
+            blocking=True,
+            context=Context(user_id=hass_admin_user.id),
+        )
+        assert rt.log_blocked is False and not log.active
+        assert hass.data[DOMAIN] is rt
+    finally:
+        log.stop()
+        thread.join(5)
+    assert not thread.is_alive()
+
+
+async def test_log_blocked_switch_restore_on(hass: HomeAssistant) -> None:
+    """An on state is restored and starts the writer."""
+    mock_restore_cache(hass, [State(LOG_BLOCKED, STATE_ON)])
+    await _setup(hass)
+    rt = hass.data[DOMAIN]
+    try:
+        assert rt.log_blocked is True and rt.block_log.active
+        assert hass.states.get(LOG_BLOCKED).state == STATE_ON
+    finally:
+        if (thread := rt.block_log.stop()) is not None:
+            thread.join(5)
+
+
+@pytest.mark.parametrize("value", [True, False, "yes"])
+async def test_former_log_blocked_option_seeds_the_switch(
+    hass: HomeAssistant, value: object
+) -> None:
+    """The former option is dropped once; only a literal True turns logging on."""
+    entry = await _setup(hass, **{CONF_LOG_BLOCKED: value})
+    rt = hass.data[DOMAIN]
+    try:
+        assert CONF_LOG_BLOCKED not in entry.options
+        assert entry.options[CONF_ALLOWED_COUNTRIES] == ["NL"]
+        assert rt.log_blocked is (value is True)
+        assert rt.block_log.active is (value is True)
+        assert hass.states.get(LOG_BLOCKED).state == (
+            STATE_ON if value is True else STATE_OFF
+        )
+        assert hass.data[DOMAIN] is rt
+    finally:
+        if (thread := rt.block_log.stop()) is not None:
+            thread.join(5)
 
 
 async def test_block_log_lifecycle(hass: HomeAssistant, hass_client_no_auth) -> None:
@@ -1839,7 +1909,7 @@ async def test_block_log_start_failure_keeps_the_firewall(
     _fake_geoip(hass)
     rt = hass.data[DOMAIN]
     assert rt.hook_installed
-    assert rt.settings.log_blocked is True
+    assert rt.log_blocked is True
     assert rt.block_log.active is False
     client = await hass_client_no_auth()
     assert (await client.get("/api/hafw_test", headers=_xff(FOREIGN))).status == 403

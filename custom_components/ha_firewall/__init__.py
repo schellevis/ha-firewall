@@ -42,7 +42,6 @@ from .const import (
     CONF_UNLOCK_MINUTES,
     DEFAULT_ALLOWED_ASNS,
     DEFAULT_ALLOWED_COUNTRIES,
-    DEFAULT_LOG_BLOCKED,
     DEFAULT_TRUSTED_NETWORKS,
     DEFAULT_UNLOCK_MINUTES,
     DOMAIN,
@@ -126,11 +125,7 @@ def build_settings(options: Mapping[str, Any]) -> FirewallSettings:
         options.get(CONF_TRUSTED_NETWORKS, DEFAULT_TRUSTED_NETWORKS),
         CONF_TRUSTED_NETWORKS,
     )
-    log_blocked = options.get(CONF_LOG_BLOCKED, DEFAULT_LOG_BLOCKED)
-    if not isinstance(log_blocked, bool):
-        raise ValueError(f"{CONF_LOG_BLOCKED} must be a boolean")  # noqa: TRY004
     return FirewallSettings(
-        log_blocked=log_blocked,
         allowed_countries=frozenset(c.upper() for c in countries),
         trusted=tuple(parse_networks(networks)),
         unlock_minutes=clamp_minutes(
@@ -192,7 +187,6 @@ def build_safe_settings(options: Mapping[str, Any]) -> FirewallSettings:
         tuple(trusted),
         minutes,
         frozenset(asns),
-        log_blocked=options.get(CONF_LOG_BLOCKED) is True,
     )
 
 
@@ -280,17 +274,6 @@ def _block_log(hass: HomeAssistant) -> BlockLog:
         block_log = BlockLog(Path(hass.config.path(GEOIP_DIR, BLOCK_LOG_FILE)))
         hass.data[BLOCK_LOG_KEY] = block_log
     return block_log
-
-
-@callback
-def _sync_block_log(rt: FirewallRuntime) -> None:
-    """Run the block log writer exactly while the option is on."""
-    if rt.block_log is None:
-        return
-    if rt.settings.log_blocked:
-        rt.block_log.start()
-    else:
-        rt.block_log.stop()
 
 
 def _asn_still_wanted(hass: HomeAssistant) -> bool:
@@ -527,6 +510,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: FirewallConfigEntry) -> 
     if previous is not None:
         runtime.login_lock = previous.login_lock
         runtime.country_filter = previous.country_filter
+        runtime.log_blocked = previous.log_blocked
         if previous.provisional:
             # Blocks counted during startup; the sensor still restores (adds)
             # the count persisted before the restart. Stats of an earlier day
@@ -540,7 +524,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: FirewallConfigEntry) -> 
 
     # Single assignment: enforcement continues with the old runtime until here.
     hass.data[DOMAIN] = runtime
-    _sync_block_log(runtime)
+    if CONF_LOG_BLOCKED in entry.options:
+        # Earlier builds had the block log as an option; it is now a switch.
+        # Seed the new switch (no restore state yet) once and drop the option.
+        runtime.log_blocked = entry.options[CONF_LOG_BLOCKED] is True
+        hass.config_entries.async_update_entry(
+            entry,
+            options={k: v for k, v in entry.options.items() if k != CONF_LOG_BLOCKED},
+        )
+    runtime.sync_block_log()
     entry.runtime_data = FirewallEntryData(runtime, restore_stats)
 
     if not hass.data.get(VIEW_REGISTERED_KEY):
@@ -607,7 +599,6 @@ async def _async_options_updated(hass: HomeAssistant, entry: ConfigEntry) -> Non
         return
     # Settings first, synchronously: no await before this assignment.
     rt.settings = settings
-    _sync_block_log(rt)
     if not settings.allowed_asns and rt.asn_db is not None:
         rt.asn_db.close()
     _update_asn_issues(hass, rt)

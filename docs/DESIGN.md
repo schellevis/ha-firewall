@@ -107,7 +107,7 @@ emergency unlock:
   `SystemRoute` and would hide the bug).
 - Prerequisites are validated before mutating; on failure everything is rolled
   back, a `hook_failed` Repairs issue is raised, and setup still succeeds (so the
-  user sees that the firewall is **not** protecting). The two switches are then
+  user sees that the firewall is **not** protecting). The switches are then
   **unavailable** (`FirewallRuntime.hook_installed`), so they cannot look healthy
   while nothing is enforced. Every reload retries the install.
 - **Order self-check** (`hook.hook_order_ok`): after install the effective chain
@@ -248,8 +248,8 @@ allowlisted AS is still blocked).
   networks are dropped, an unusable country list falls back to the default, an
   unusable duration to 60 minutes — and the hook is still installed.
 - **Provisional runtime.** A first setup (no runtime in `hass.data`) publishes a
-  provisional `FirewallRuntime` (settings from the stored options, switches on,
-  GeoIP not yet loaded) and installs the hook *before its first await*. The login
+  provisional `FirewallRuntime` (settings from the stored options, rule switches
+  on, block log off, GeoIP not yet loaded) and installs the hook *before its first await*. The login
   lock therefore holds while the GeoIP database and the unlock manager load, and
   keeps holding if the setup then fails (`SETUP_ERROR`). The final runtime replaces
   it in the publication turn and takes over its stats; the sensor still adds the
@@ -456,7 +456,7 @@ path.
   (review #7). Note that HA's own `security_filter` already rejects CR/LF/TAB in
   the path with 400, before the firewall; ESC, VT, U+2028 etc. do get through.
 - The unlock view logs one line per *wrong code* (IP only); wrong ids are silent.
-- **Blocked-requests file** (opt-in, `log_blocked`, `blocklog.py`): one line per
+- **Blocked-requests file** (opt-in, `blocklog.py`): one line per
   block, *not* throttled, in `<config>/ha_firewall/blocked.log`. The attacker
   controls the volume, so both resources are bounded: disk by rotation (5 MB,
   two backups) and memory by one bounded queue (10,000 lines) that lives as long
@@ -473,8 +473,11 @@ path.
   databases. `start`/`stop`/`write` are called from the event loop only and
   never block or raise; in particular a thread that cannot be started is logged
   and leaves `active` false, so it cannot prevent `install_hook`. Accepting
-  lines follows the option (`_sync_block_log`, in place on options changes, kept
-  across reloads); teardown calls `stop()`. There is at most **one** writer
+  lines follows the `log_blocked` switch (`FirewallRuntime.log_blocked`, a
+  runtime flag like the rule switches, not a setting; `sync_block_log` on toggle
+  and restore, flag copied across reloads); teardown calls `stop()`. It was an
+  option in earlier builds: setup seeds the flag from a stored `log_blocked`
+  option (only a literal `true` turns it on) and removes the option once. There is at most **one** writer
   thread: `stop()` only queues a sentinel, and a `start()` while the old thread
   is still draining re-uses that thread instead of creating a second one (two
   handlers rotating the same file would lose lines). The thread ends at a

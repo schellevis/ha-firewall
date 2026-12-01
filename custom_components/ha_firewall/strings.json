@@ -8,12 +8,10 @@
           "allowed_countries": "Allowed countries",
           "allowed_asns": "Networks (AS numbers) that bypass the country filter",
           "trusted_networks": "Trusted networks (IP or CIDR)",
-          "unlock_minutes": "Emergency unlock duration (minutes)",
-          "log_blocked": "Log every blocked request to a file"
+          "unlock_minutes": "Emergency unlock duration (minutes)"
         },
         "data_description": {
-          "allowed_asns": "For example AS1136 for your mobile carrier. Addresses in these networks pass the country filter even when their location is wrong; the login page stays blocked for them. Avoid cloud and hosting networks.",
-          "log_blocked": "Writes one line per blocked request (time, rule, IP address, country, method, path) to `ha_firewall/blocked.log` in the configuration folder. The file is rotated at 5 MB and two older files are kept. Off by default; the Home Assistant log and the events stay rate-limited either way."
+          "allowed_asns": "For example AS1136 for your mobile carrier. Addresses in these networks pass the country filter even when their location is wrong; the login page stays blocked for them. Avoid cloud and hosting networks."
         }
       },
       "totp": {
@@ -50,12 +48,10 @@
           "allowed_countries": "Allowed countries",
           "allowed_asns": "Networks (AS numbers) that bypass the country filter",
           "trusted_networks": "Trusted networks (IP or CIDR)",
-          "unlock_minutes": "Emergency unlock duration (minutes)",
-          "log_blocked": "Log every blocked request to a file"
+          "unlock_minutes": "Emergency unlock duration (minutes)"
         },
         "data_description": {
-          "allowed_asns": "For example AS1136 for your mobile carrier. Addresses in these networks pass the country filter even when their location is wrong; the login page stays blocked for them. Avoid cloud and hosting networks.",
-          "log_blocked": "Writes one line per blocked request (time, rule, IP address, country, method, path) to `ha_firewall/blocked.log` in the configuration folder. The file is rotated at 5 MB and two older files are kept. Off by default; the Home Assistant log and the events stay rate-limited either way."
+          "allowed_asns": "For example AS1136 for your mobile carrier. Addresses in these networks pass the country filter even when their location is wrong; the login page stays blocked for them. Avoid cloud and hosting networks."
         }
       },
       "check_connection": {
@@ -84,6 +80,9 @@
       },
       "country_filter": {
         "name": "Country filter"
+      },
+      "log_blocked": {
+        "name": "Log blocked requests"
       }
     },
     "sensor": {

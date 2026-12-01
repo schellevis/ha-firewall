@@ -121,7 +121,7 @@ def _build_middleware(hass: HomeAssistant) -> Callable[..., Awaitable[web.Stream
         now = dt_util.utcnow()
         stats = rt.stats
         method = sanitize(request.method, 16)
-        if s.log_blocked and (block_log := rt.block_log) is not None:
+        if rt.log_blocked and (block_log := rt.block_log) is not None:
             # Every block, unthrottled: queued only, a thread does the I/O.
             block_log.write(
                 format_line(now, rule.value, ip_str, country, method, path)

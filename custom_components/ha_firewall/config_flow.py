@@ -21,7 +21,6 @@ from homeassistant.generated.countries import COUNTRIES
 from homeassistant.helpers.http import current_request
 from homeassistant.helpers.network import NoURLAvailableError, get_url
 from homeassistant.helpers.selector import (
-    BooleanSelector,
     NumberSelector,
     NumberSelectorConfig,
     NumberSelectorMode,
@@ -38,14 +37,12 @@ from .const import (
     CONF_ALLOWED_ASNS,
     CONF_ALLOWED_COUNTRIES,
     CONF_ENROLLED_COUNTER,
-    CONF_LOG_BLOCKED,
     CONF_TOTP_SECRET,
     CONF_TRUSTED_NETWORKS,
     CONF_UNLOCK_ID,
     CONF_UNLOCK_MINUTES,
     DEFAULT_ALLOWED_ASNS,
     DEFAULT_ALLOWED_COUNTRIES,
-    DEFAULT_LOG_BLOCKED,
     DEFAULT_TRUSTED_NETWORKS,
     DEFAULT_UNLOCK_MINUTES,
     DOMAIN,
@@ -140,10 +137,6 @@ def _settings_schema(defaults: Mapping[str, Any]) -> probatio.Schema:
                     mode=NumberSelectorMode.BOX,
                 )
             ),
-            probatio.Required(
-                CONF_LOG_BLOCKED,
-                default=defaults.get(CONF_LOG_BLOCKED, DEFAULT_LOG_BLOCKED) is True,
-            ): BooleanSelector(),
         }
     )
 
@@ -180,7 +173,6 @@ def _validate_settings(
         CONF_TRUSTED_NETWORKS: networks,
         CONF_UNLOCK_MINUTES: minutes,
         CONF_ALLOWED_ASNS: asns,
-        CONF_LOG_BLOCKED: user_input.get(CONF_LOG_BLOCKED) is True,
     }
     return cleaned, errors
 

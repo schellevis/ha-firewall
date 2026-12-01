@@ -8,12 +8,10 @@
           "allowed_countries": "Toegestane landen",
           "allowed_asns": "Netwerken (AS-nummers) die het landenfilter omzeilen",
           "trusted_networks": "Vertrouwde netwerken (IP of CIDR)",
-          "unlock_minutes": "Duur nood-release (minuten)",
-          "log_blocked": "Elk geblokkeerd verzoek naar een bestand loggen"
+          "unlock_minutes": "Duur nood-release (minuten)"
         },
         "data_description": {
-          "allowed_asns": "Bijvoorbeeld AS1136 voor je mobiele provider. Adressen in deze netwerken komen door het landenfilter, ook wanneer hun locatie verkeerd is; de aanmeldpagina blijft voor hen geblokkeerd. Vermijd cloud- en hostingnetwerken.",
-          "log_blocked": "Schrijft één regel per geblokkeerd verzoek (tijd, regel, IP-adres, land, methode, pad) naar `ha_firewall/blocked.log` in de configuratiemap. Het bestand wordt bij 5 MB geroteerd en er blijven twee oudere bestanden bewaard. Staat standaard uit; het Home Assistant-logboek en de events blijven hoe dan ook begrensd."
+          "allowed_asns": "Bijvoorbeeld AS1136 voor je mobiele provider. Adressen in deze netwerken komen door het landenfilter, ook wanneer hun locatie verkeerd is; de aanmeldpagina blijft voor hen geblokkeerd. Vermijd cloud- en hostingnetwerken."
         }
       },
       "totp": {
@@ -50,12 +48,10 @@
           "allowed_countries": "Toegestane landen",
           "allowed_asns": "Netwerken (AS-nummers) die het landenfilter omzeilen",
           "trusted_networks": "Vertrouwde netwerken (IP of CIDR)",
-          "unlock_minutes": "Duur nood-release (minuten)",
-          "log_blocked": "Elk geblokkeerd verzoek naar een bestand loggen"
+          "unlock_minutes": "Duur nood-release (minuten)"
         },
         "data_description": {
-          "allowed_asns": "Bijvoorbeeld AS1136 voor je mobiele provider. Adressen in deze netwerken komen door het landenfilter, ook wanneer hun locatie verkeerd is; de aanmeldpagina blijft voor hen geblokkeerd. Vermijd cloud- en hostingnetwerken.",
-          "log_blocked": "Schrijft één regel per geblokkeerd verzoek (tijd, regel, IP-adres, land, methode, pad) naar `ha_firewall/blocked.log` in de configuratiemap. Het bestand wordt bij 5 MB geroteerd en er blijven twee oudere bestanden bewaard. Staat standaard uit; het Home Assistant-logboek en de events blijven hoe dan ook begrensd."
+          "allowed_asns": "Bijvoorbeeld AS1136 voor je mobiele provider. Adressen in deze netwerken komen door het landenfilter, ook wanneer hun locatie verkeerd is; de aanmeldpagina blijft voor hen geblokkeerd. Vermijd cloud- en hostingnetwerken."
         }
       },
       "check_connection": {
@@ -84,6 +80,9 @@
       },
       "country_filter": {
         "name": "Landenfilter"
+      },
+      "log_blocked": {
+        "name": "Geblokkeerde verzoeken loggen"
       }
     },
     "sensor": {
