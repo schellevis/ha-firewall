@@ -8,8 +8,8 @@ uv pip install --python .venv/bin/python -r requirements_test.txt
 PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest -p no:cacheprovider -q
 ```
 
-345 tests (`pytest-homeassistant` 2026.11.3 → Home Assistant 2026.11.3, aiohttp
-3.14.5; also green on 2026.12.0b2). Tests never touch the network.
+387 tests (`pytest-homeassistant` 2026.11.3 → Home Assistant 2026.11.3, aiohttp
+3.14.5; also green on 2026.12.0b3). Tests never touch the network.
 
 `pytest-homeassistant` is Home Assistant's own test package and is versioned like
 Home Assistant: to test against another release, install
@@ -83,7 +83,12 @@ checks 34 behaviours:
 ```bash
 .venv/bin/python scripts/e2e/e2e.py          # cleans up containers afterwards
 .venv/bin/python scripts/e2e/e2e.py --keep   # keep containers for inspection
+HAFW_E2E_IMAGE=ghcr.io/home-assistant/home-assistant:2026.12.0b3 \
+  .venv/bin/python scripts/e2e/e2e.py        # another Home Assistant image
 ```
+
+The image defaults to 2026.10.4 (the minimum supported version); all 34 checks
+also pass on 2026.11.3 and 2026.12.0b3.
 
 Requirements and notes:
 
