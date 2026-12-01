@@ -456,6 +456,39 @@ path.
   (review #7). Note that HA's own `security_filter` already rejects CR/LF/TAB in
   the path with 400, before the firewall; ESC, VT, U+2028 etc. do get through.
 - The unlock view logs one line per *wrong code* (IP only); wrong ids are silent.
+- **Blocked-requests file** (opt-in, `log_blocked`, `blocklog.py`): one line per
+  block, *not* throttled, in `<config>/ha_firewall/blocked.log`. The attacker
+  controls the volume, so both resources are bounded: disk by rotation (5 MB,
+  two backups) and memory by one bounded queue (10,000 lines) that lives as long
+  as the `BlockLog` object. Overflow is dropped and counted; the writer writes
+  the count as a `#` line when the queue is empty again and before it exits, so
+  the loss is reported even when no further request arrives. The middleware
+  keeps its "no I/O, no executor job" rule: it formats the line from already
+  sanitized values and calls `put_nowait`; a daemon thread owns the file and is
+  the only code that touches the disk. Files are created 0600 and an existing
+  file is `fchmod`ed to 0600 on open (rotated files keep that mode). A write
+  error is logged once per failure streak (exception type only) and the writer
+  keeps running.
+- **Block log lifecycle.** The `BlockLog` object is process-wide like the
+  databases. `start`/`stop`/`write` are called from the event loop only and
+  never block or raise; in particular a thread that cannot be started is logged
+  and leaves `active` false, so it cannot prevent `install_hook`. Accepting
+  lines follows the option (`_sync_block_log`, in place on options changes, kept
+  across reloads); teardown calls `stop()`. There is at most **one** writer
+  thread: `stop()` only queues a sentinel, and a `start()` while the old thread
+  is still draining re-uses that thread instead of creating a second one (two
+  handlers rotating the same file would lose lines). The thread ends at a
+  sentinel only if, under the lock, logging is still off and the queue is
+  empty; all its file work is done before that decision. On
+  `EVENT_HOMEASSISTANT_CLOSE` the log is stopped and the thread joined in the
+  executor (at most 5 s), so a normal shutdown writes out the queue.
+- **Block log line format.** Space separated, path last because a path may
+  contain spaces; spaces in the earlier fields become `_`. `sanitize` escapes
+  every character `str.splitlines` splits on, so one block is always one line.
+  The address goes through `sanitize` too (in the hook, so also for the HA log,
+  the event and the sensor): an IPv6 scope id (`%...`) is free text that
+  `ipaddress` and HA's forwarded middleware keep verbatim. The unlock path can
+  never appear: `decide` allows it before any rule.
 
 ## Secrets at rest
 

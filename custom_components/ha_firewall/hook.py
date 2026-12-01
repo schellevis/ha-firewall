@@ -11,6 +11,7 @@ from homeassistant.components.http.const import is_supervisor_unix_socket_reques
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
 
+from .blocklog import format_line
 from .const import DOMAIN, EVENT_BLOCKED, HOOK_INSTALLED_KEY
 from .rules import Rule, decide, parse_ip, resolve_client, sanitize
 from .unlock import UNLOCK_MANAGER_KEY, forwarded_for
@@ -106,18 +107,25 @@ def _build_middleware(hass: HomeAssistant) -> Callable[..., Awaitable[web.Stream
         assert rule is not None
         client = resolve_client(request.remote, xff, s.trusted)
         remote_ip = parse_ip(request.remote)
+        # Attacker-controlled values: escape control characters, bound length.
+        # That includes the address: an IPv6 scope id (`%...`) is free text.
         if client is not None:
-            ip_str = str(client)
+            ip_str = sanitize(client, 64) or "unknown"
         elif remote_ip is not None:
             # Mixed forwarded chain: the remote is an intermediate hop.
-            ip_str = f"unidentified via {remote_ip}"
+            ip_str = f"unidentified via {sanitize(remote_ip, 64)}"
         else:
             ip_str = "unknown"
-        # Attacker-controlled values: escape control characters, bound length.
         path = sanitize(request.path)
         country = sanitize(decision.country, 8)
         now = dt_util.utcnow()
         stats = rt.stats
+        method = sanitize(request.method, 16)
+        if s.log_blocked and (block_log := rt.block_log) is not None:
+            # Every block, unthrottled: queued only, a thread does the I/O.
+            block_log.write(
+                format_line(now, rule.value, ip_str, country, method, path)
+            )
         if stats.record(ip_str, country, rule.value, path or "", now):
             hass.bus.async_fire(
                 EVENT_BLOCKED,
@@ -125,7 +133,7 @@ def _build_middleware(hass: HomeAssistant) -> Callable[..., Awaitable[web.Stream
                     "ip": ip_str,
                     "country": country,
                     "path": path,
-                    "method": sanitize(request.method, 16),
+                    "method": method,
                     "rule": rule.value,
                 },
             )
