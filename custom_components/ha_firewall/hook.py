@@ -12,8 +12,9 @@ from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
 
 from .blocklog import format_line
-from .const import DOMAIN, EVENT_BLOCKED, HOOK_INSTALLED_KEY
+from .const import ALLOW_HEADER, EVENT_BLOCKED, HOOK_INSTALLED_KEY
 from .rules import Rule, decide, parse_ip, resolve_client, sanitize
+from .runtime import active
 from .unlock import UNLOCK_MANAGER_KEY, forwarded_for
 
 _LOGGER = logging.getLogger(__name__)
@@ -27,6 +28,7 @@ _OUTER_MIDDLEWARES = (_FORWARDED_MIDDLEWARE, "ban_middleware")
 MESSAGES = {
     Rule.LOGIN: "Login is only possible from your home network.",
     Rule.COUNTRY: "Access from your location is not allowed.",
+    Rule.METHOD: "Method not allowed.",
 }
 
 _HTML = (
@@ -46,16 +48,19 @@ def _wants_html(request: web.Request) -> bool:
 
 
 def _block_response(request: web.Request, rule: Rule) -> web.Response:
-    """Build the 403 response for a blocked request (no IP/config details)."""
+    """Build the response for a blocked request (no IP/config details)."""
     message = MESSAGES[rule]
+    status = 405 if rule is Rule.METHOD else 403
+    headers = {"Allow": ALLOW_HEADER} if rule is Rule.METHOD else None
     if _wants_html(request):
         return web.Response(
-            status=403,
+            status=status,
             text=_HTML.format(message=escape(message)),
             content_type="text/html",
             charset="utf-8",
+            headers=headers,
         )
-    return web.json_response({"message": message}, status=403)
+    return web.json_response({"message": message}, status=status, headers=headers)
 
 
 def _never_unlocked(_ip: object) -> bool:
@@ -70,32 +75,29 @@ def _build_middleware(hass: HomeAssistant) -> Callable[..., Awaitable[web.Stream
         request: web.Request,
         handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
     ) -> web.StreamResponse:
-        rt = hass.data.get(DOMAIN)
-        if rt is None or is_supervisor_unix_socket_request(request):
+        found = active(hass)
+        if found is None or is_supervisor_unix_socket_request(request):
             return await handler(request)
+        rt, _entry = found
 
         s = rt.settings
         mgr = hass.data.get(UNLOCK_MANAGER_KEY)
-        geoip = rt.geoip
-        asn_db = rt.asn_db
         xff = (
             forwarded_for(request) if hdrs.X_FORWARDED_FOR in request.headers else ()
         )
         decision = decide(
             remote=request.remote,
             path=request.path,
+            method=request.method,
+            method_filter=rt.method_filter,
             trusted=s.trusted,
             is_unlocked=mgr.is_unlocked if mgr is not None else _never_unlocked,
             login_lock=rt.login_lock,
             country_filter=rt.country_filter,
-            lookup_country=(
-                geoip.lookup if geoip is not None and geoip.loaded else None
-            ),
+            lookup_country=rt.geoip.lookup if rt.geoip.loaded else None,
             allowed_countries=s.allowed_countries,
             lookup_asn=(
-                asn_db.lookup
-                if asn_db is not None and asn_db.loaded and s.allowed_asns
-                else None
+                rt.asn_db.lookup if rt.asn_db.loaded and s.allowed_asns else None
             ),
             allowed_asns=s.allowed_asns,
             forwarded_for=xff,

@@ -17,6 +17,11 @@ CONF_ENROLLED_COUNTER = "enrolled_counter"
 UNLOCK_PATH_PREFIX = "/api/ha_firewall/unlock/"
 LOGIN_PATHS_EXACT = frozenset({"/auth/authorize", "/auth/login_flow", "/auth/providers"})
 LOGIN_PATH_PREFIXES = ("/auth/login_flow/",)
+# Methods every Home Assistant view registers. Order is the Allow header.
+ALLOWED_METHODS = frozenset(
+    {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
+)
+ALLOW_HEADER = "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS"
 EVENT_BLOCKED = "ha_firewall_blocked"
 EVENT_UNLOCKED = "ha_firewall_unlocked"
 ISSUE_THRESHOLD = "login_attempts_threshold_disabled"

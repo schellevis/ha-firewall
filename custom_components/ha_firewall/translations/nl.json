@@ -81,6 +81,9 @@
       "country_filter": {
         "name": "Landenfilter"
       },
+      "method_filter": {
+        "name": "Methodefilter"
+      },
       "log_blocked": {
         "name": "Geblokkeerde verzoeken loggen"
       }

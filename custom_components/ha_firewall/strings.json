@@ -81,6 +81,9 @@
       "country_filter": {
         "name": "Country filter"
       },
+      "method_filter": {
+        "name": "Method filter"
+      },
       "log_blocked": {
         "name": "Log blocked requests"
       }
