@@ -18,7 +18,7 @@ from homeassistant.config_entries import (
     ConfigEntryChange,
     ConfigEntryState,
 )
-from homeassistant.const import Platform
+from homeassistant.const import EVENT_HOMEASSISTANT_CLOSE, Platform
 from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.helpers import (
     device_registry as dr,
@@ -32,14 +32,17 @@ from homeassistant.util import dt as dt_util
 
 from .const import (
     CONF_ALLOWED_ASNS,
+    BLOCK_LOG_FILE,
     CONF_ALLOWED_COUNTRIES,
     CONF_ENROLLED_COUNTER,
+    CONF_LOG_BLOCKED,
     CONF_TOTP_SECRET,
     CONF_TRUSTED_NETWORKS,
     CONF_UNLOCK_ID,
     CONF_UNLOCK_MINUTES,
     DEFAULT_ALLOWED_ASNS,
     DEFAULT_ALLOWED_COUNTRIES,
+    DEFAULT_LOG_BLOCKED,
     DEFAULT_TRUSTED_NETWORKS,
     DEFAULT_UNLOCK_MINUTES,
     DOMAIN,
@@ -51,6 +54,7 @@ from .const import (
     ISSUE_HOOK,
     ISSUE_THRESHOLD,
 )
+from .blocklog import BlockLog
 from .geoip import ASN, COUNTRY, DatabaseKind, GeoIPDatabase
 from .hook import hook_order_ok, install_hook
 from .rules import IPNetwork, clamp_minutes, format_asn, parse_asns, parse_networks
@@ -72,6 +76,11 @@ GEOIP_UPDATE_INTERVAL = timedelta(hours=24)
 # Process-wide: one GeoIPDatabase per kind (keyed by kind.label), kept across
 # reloads and teardown so database work always serialises on one lock.
 GEOIP_REGISTRY_KEY = "ha_firewall_geoip_databases"
+# Process-wide: the one BlockLog (writer thread only while opted in), kept
+# across reloads and teardown like the databases.
+BLOCK_LOG_KEY = "ha_firewall_block_log"
+# Seconds the shutdown waits for the writer thread to finish its queue.
+BLOCK_LOG_FLUSH_TIMEOUT = 5
 # Process-wide: remover of the options update listener. Registered once and
 # kept across reloads so options changes always reach the enforcing runtime.
 OPTIONS_LISTENER_KEY = "ha_firewall_options_listener"
@@ -117,7 +126,11 @@ def build_settings(options: Mapping[str, Any]) -> FirewallSettings:
         options.get(CONF_TRUSTED_NETWORKS, DEFAULT_TRUSTED_NETWORKS),
         CONF_TRUSTED_NETWORKS,
     )
+    log_blocked = options.get(CONF_LOG_BLOCKED, DEFAULT_LOG_BLOCKED)
+    if not isinstance(log_blocked, bool):
+        raise ValueError(f"{CONF_LOG_BLOCKED} must be a boolean")  # noqa: TRY004
     return FirewallSettings(
+        log_blocked=log_blocked,
         allowed_countries=frozenset(c.upper() for c in countries),
         trusted=tuple(parse_networks(networks)),
         unlock_minutes=clamp_minutes(
@@ -174,7 +187,13 @@ def build_safe_settings(options: Mapping[str, Any]) -> FirewallSettings:
                 asns.update(parse_asns([value]))
             except ValueError:
                 continue
-    return FirewallSettings(countries, tuple(trusted), minutes, frozenset(asns))
+    return FirewallSettings(
+        countries,
+        tuple(trusted),
+        minutes,
+        frozenset(asns),
+        log_blocked=options.get(CONF_LOG_BLOCKED) is True,
+    )
 
 
 def _settings_from(options: Mapping[str, Any]) -> FirewallSettings:
@@ -252,6 +271,26 @@ def _registry_db[T](hass: HomeAssistant, kind: DatabaseKind[T]) -> GeoIPDatabase
         db = GeoIPDatabase(hass, Path(hass.config.path(GEOIP_DIR)), kind)
         registry[kind.label] = db
     return db
+
+
+def _block_log(hass: HomeAssistant) -> BlockLog:
+    """Get or create (no I/O, no thread) the process-wide block log."""
+    block_log: BlockLog | None = hass.data.get(BLOCK_LOG_KEY)
+    if block_log is None:
+        block_log = BlockLog(Path(hass.config.path(GEOIP_DIR, BLOCK_LOG_FILE)))
+        hass.data[BLOCK_LOG_KEY] = block_log
+    return block_log
+
+
+@callback
+def _sync_block_log(rt: FirewallRuntime) -> None:
+    """Run the block log writer exactly while the option is on."""
+    if rt.block_log is None:
+        return
+    if rt.settings.log_blocked:
+        rt.block_log.start()
+    else:
+        rt.block_log.stop()
 
 
 def _asn_still_wanted(hass: HomeAssistant) -> bool:
@@ -400,7 +439,14 @@ def _register_process_listeners(hass: HomeAssistant, entry: ConfigEntry) -> None
         def _registry_changed(_event: Event[Any]) -> None:
             _check_owner()
 
+        async def _flush_block_log(_event: Event[Any]) -> None:
+            """Home Assistant is closing: write out the queued lines."""
+            block_log: BlockLog | None = hass.data.get(BLOCK_LOG_KEY)
+            if block_log is not None and (thread := block_log.stop()) is not None:
+                await hass.async_add_executor_job(thread.join, BLOCK_LOG_FLUSH_TIMEOUT)
+
         removers = [
+            hass.bus.async_listen_once(EVENT_HOMEASSISTANT_CLOSE, _flush_block_log),
             async_dispatcher_connect(hass, SIGNAL_CONFIG_ENTRY_CHANGED, _entry_changed),
             hass.bus.async_listen(
                 er.EVENT_ENTITY_REGISTRY_UPDATED,
@@ -454,6 +500,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: FirewallConfigEntry) -> 
         settings=_settings_from(entry.options),
         geoip=geoip,
         asn_db=asn_db,
+        block_log=_block_log(hass),
     )
     restore_stats = True
     if previous is not None:
@@ -465,6 +512,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: FirewallConfigEntry) -> 
 
     # Single assignment: enforcement continues with the old runtime until here.
     hass.data[DOMAIN] = runtime
+    _sync_block_log(runtime)
     entry.runtime_data = FirewallEntryData(runtime, restore_stats)
 
     if not hass.data.get(VIEW_REGISTERED_KEY):
@@ -531,6 +579,7 @@ async def _async_options_updated(hass: HomeAssistant, entry: ConfigEntry) -> Non
         return
     # Settings first, synchronously: no await before this assignment.
     rt.settings = settings
+    _sync_block_log(rt)
     if not settings.allowed_asns and rt.asn_db is not None:
         rt.asn_db.close()
     _update_asn_issues(hass, rt)
@@ -576,6 +625,9 @@ def _teardown_shared_state(hass: HomeAssistant) -> UnlockManager | None:
                 databases.setdefault(id(db), db)
     for db in databases.values():
         db.close()
+    block_log: BlockLog | None = hass.data.get(BLOCK_LOG_KEY)
+    if block_log is not None:
+        block_log.stop()
     manager: UnlockManager | None = hass.data.pop(UNLOCK_MANAGER_KEY, None)
     for issue_id in (
         ISSUE_GEOIP,

@@ -16,6 +16,7 @@ from homeassistant.components.http import HomeAssistantView
 from homeassistant.auth.const import GROUP_ID_USER
 from homeassistant.config_entries import ConfigEntryDisabler, ConfigEntryState
 from homeassistant.const import (
+    EVENT_HOMEASSISTANT_CLOSE,
     EVENT_HOMEASSISTANT_STOP,
     STATE_OFF,
     STATE_ON,
@@ -50,6 +51,7 @@ from custom_components.ha_firewall import (
 from custom_components.ha_firewall.const import (
     CONF_ALLOWED_ASNS,
     CONF_ALLOWED_COUNTRIES,
+    CONF_LOG_BLOCKED,
     CONF_TOTP_SECRET,
     CONF_TRUSTED_NETWORKS,
     CONF_UNLOCK_ID,
@@ -1574,6 +1576,91 @@ def test_build_safe_settings_drops_invalid_asns() -> None:
         frozenset({1136, 33915})
     )
     assert build_settings({}).allowed_asns == frozenset()
+
+
+def test_build_settings_log_blocked() -> None:
+    """Off by default; a non-boolean is invalid and falls back to off."""
+    assert build_settings({}).log_blocked is False
+    assert build_settings({CONF_LOG_BLOCKED: True}).log_blocked is True
+    with pytest.raises(ValueError, match="log_blocked"):
+        build_settings({CONF_LOG_BLOCKED: "yes"})
+    assert build_safe_settings({CONF_LOG_BLOCKED: "yes"}).log_blocked is False
+    assert build_safe_settings({CONF_LOG_BLOCKED: True}).log_blocked is True
+
+
+async def test_block_log_lifecycle(hass: HomeAssistant, hass_client_no_auth) -> None:
+    """Opted in: every block lands in <config>/ha_firewall/blocked.log.
+
+    The writer survives a reload and stops when the entry is disabled.
+    """
+    entry = await _setup(hass, **{CONF_LOG_BLOCKED: True})
+    _fake_geoip(hass)
+    log = hass.data[DOMAIN].block_log
+    thread = log._thread
+    try:
+        assert log.active
+        assert log.path == Path(hass.config.path("ha_firewall", "blocked.log"))
+        client = await hass_client_no_auth()
+        for _ in range(2):
+            assert (
+                await client.get("/api/hafw_test", headers=_xff(FOREIGN))
+            ).status == 403
+
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+        assert hass.data[DOMAIN].block_log is log
+        assert log.active
+        assert log._thread is thread
+
+        await hass.config_entries.async_set_disabled_by(
+            entry.entry_id, ConfigEntryDisabler.USER
+        )
+        await hass.async_block_till_done()
+        assert not log.active
+    finally:
+        log.stop()
+        thread.join(5)
+    assert not thread.is_alive()
+    lines = log.path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2
+    assert all(line.endswith(f" country {FOREIGN} US GET /api/hafw_test") for line in lines)
+
+
+async def test_block_log_flushed_when_home_assistant_closes(
+    hass: HomeAssistant, hass_client_no_auth
+) -> None:
+    """At shutdown the queued lines are written and the writer thread ends."""
+    await _setup(hass, **{CONF_LOG_BLOCKED: True})
+    _fake_geoip(hass)
+    log = hass.data[DOMAIN].block_log
+    thread = log._thread
+    try:
+        client = await hass_client_no_auth()
+        assert (await client.get("/api/hafw_test", headers=_xff(FOREIGN))).status == 403
+        hass.bus.async_fire(EVENT_HOMEASSISTANT_CLOSE)
+        await hass.async_block_till_done()
+        assert not log.active
+        assert not thread.is_alive()
+    finally:
+        log.stop()
+        thread.join(5)
+    assert log.path.read_text(encoding="utf-8").count("\n") == 1
+
+
+async def test_block_log_start_failure_keeps_the_firewall(
+    hass: HomeAssistant, hass_client_no_auth
+) -> None:
+    """A writer that cannot start must not stop the hook from being installed."""
+    with patch("threading.Thread.start", side_effect=RuntimeError("no threads")):
+        await _setup(hass, **{CONF_LOG_BLOCKED: True})
+    _fake_geoip(hass)
+    rt = hass.data[DOMAIN]
+    assert rt.hook_installed
+    assert rt.settings.log_blocked is True
+    assert rt.block_log.active is False
+    client = await hass_client_no_auth()
+    assert (await client.get("/api/hafw_test", headers=_xff(FOREIGN))).status == 403
+    assert not rt.block_log.path.exists()
 
 
 async def test_asn_unavailable_issue_lifecycle(hass: HomeAssistant) -> None:

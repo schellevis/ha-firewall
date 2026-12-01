@@ -18,6 +18,7 @@ TOTP unlock via a secret URL, two switches and a blocked-requests sensor. See
   - `runtime.py` — shared mutable runtime state (`FirewallRuntime`, immutable `FirewallSettings`, `BlockStats`).
   - `hook.py` — the aiohttp request middleware, its install (`install_hook`) and the middleware-order self-check (`hook_order_ok`); the middleware does no per-request I/O and no executor jobs.
   - `unlock.py` — TOTP verification, the unlock view, the grant/limiter/persistence `UnlockManager`, and the HA native ban-accounting adapter `async_count_native_failure`.
+  - `blocklog.py` — the opt-in blocked-requests log file (`BlockLog`): bounded queue filled by the middleware, rotating file written by a daemon thread.
   - `geoip.py` — DB-IP Lite MMDB download, validation, atomic swap and cached lookup for the country and ASN databases (`DatabaseKind`).
   - `config_flow.py` — config + options flows (settings and TOTP enrollment/reset).
   - `switch.py`, `sensor.py` — the two switches and the blocked-today sensor.

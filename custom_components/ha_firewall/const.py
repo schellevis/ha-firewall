@@ -39,6 +39,10 @@ LIMIT_GLOBAL_HARD = 60  # hard: absolute cap on wrong codes per window
 LIMIT_WINDOW = timedelta(hours=1)
 CONF_ALLOWED_ASNS = "allowed_asns"
 DEFAULT_ALLOWED_ASNS: list[int] = []
+CONF_LOG_BLOCKED = "log_blocked"
+DEFAULT_LOG_BLOCKED = False
+# Opt-in file (in GEOIP_DIR) with one line per blocked request.
+BLOCK_LOG_FILE = "blocked.log"
 MIN_ASN = 1
 MAX_ASN = 4_294_967_295
 ASN_FILE = "dbip-asn-lite.mmdb"

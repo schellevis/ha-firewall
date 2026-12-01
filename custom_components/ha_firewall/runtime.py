@@ -13,6 +13,7 @@ from .const import BLOCK_EMIT_LIMIT, BLOCK_EMIT_WINDOW, BLOCK_LOG_INTERVAL
 from .rules import IPNetwork
 
 if TYPE_CHECKING:
+    from .blocklog import BlockLog
     from .rules import AsnInfo
     from .geoip import GeoIPDatabase
 
@@ -27,6 +28,8 @@ class FirewallSettings:
     trusted: tuple[IPNetwork, ...]
     unlock_minutes: int
     allowed_asns: frozenset[int] = frozenset()
+    # Opt-in: write every blocked request to the block log file.
+    log_blocked: bool = False
 
 
 @dataclass
@@ -130,4 +133,6 @@ class FirewallRuntime:
     # Always set by async_setup_entry (one object per process, see __init__).
     asn_db: GeoIPDatabase[AsnInfo] | None = None
     stats: BlockStats = field(default_factory=BlockStats)
+    # Process-wide writer; only active while `settings.log_blocked` is set.
+    block_log: BlockLog | None = None
     hook_installed: bool = True
