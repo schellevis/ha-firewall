@@ -1,4 +1,5 @@
-"""End-to-end check of ha_firewall in a real Home Assistant 2026.10.4 container.
+"""End-to-end check of ha_firewall in a real Home Assistant container
+(2026.10.4 by default; override with HAFW_E2E_IMAGE).
 
 See docs/TESTING.md. Run from the repository root with the dev venv:
     .venv/bin/python scripts/e2e/e2e.py [--keep]
@@ -14,7 +15,7 @@ BASE = os.environ.get("HAFW_E2E_DIR", "/tmp/hafw-e2e")
 CFG = f"{BASE}/config"
 NET, SUBNET = "hafw-e2e", "10.231.77.0/24"
 HA_IP, CL_IP = "10.231.77.10", "10.231.77.20"
-IMAGE = "ghcr.io/home-assistant/home-assistant:2026.10.4"
+IMAGE = os.environ.get("HAFW_E2E_IMAGE", "ghcr.io/home-assistant/home-assistant:2026.10.4")
 INNER = f"http://{HA_IP}:8123"
 CLIENT_ID = "http://127.0.0.1:18123/"
 REDIRECT = "http://127.0.0.1:18123/?auth_callback=1"
