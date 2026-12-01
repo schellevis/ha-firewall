@@ -7,17 +7,20 @@ from datetime import UTC, datetime
 import gzip
 from ipaddress import ip_address
 import json
+import logging
 from pathlib import Path
 import threading
 import time
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 
 from mmdb_writer import MMDBWriter
+import maxminddb
 import netaddr
 import pytest
 from pytest_homeassistant.test_util.aiohttp import (
     AiohttpClientMockResponse,
 )
+from yarl import URL
 
 from custom_components.ha_firewall import geoip
 from custom_components.ha_firewall.const import (
@@ -551,3 +554,50 @@ async def test_caller_cancellation_does_not_cancel_work(
     assert readers[1] is db._reader
     assert is_closed(readers[0])
     assert not is_closed(readers[1])
+
+
+async def test_lookup_corrupt_record_is_unknown(db, gdir, caplog):
+    """A record that fails to decode is 'unknown', never an exception."""
+    await loaded_old(db, gdir)
+    reader = db._reader
+
+    class Broken:
+        def get(self, _key):
+            raise maxminddb.InvalidDatabaseError("corrupt")
+
+        def close(self):
+            reader.close()
+
+    db._reader = Broken()
+    with caplog.at_level(logging.WARNING):
+        assert db.lookup(ip_address("145.97.1.1")) is None
+        assert db.lookup(ip_address("145.97.1.2")) is None
+    assert sum("corrupt" in r.getMessage() for r in caplog.records) == 1
+
+
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        # preservation cases (already correct before the change)
+        ("nl", "NL"), ("US", "US"),
+        # RED cases (returned unvalidated before the change)
+        ("**x**", None), ("NLD", None), ("N", None), ("", None), ("ÄÖ", None),
+    ],
+)
+def test_extract_country_validates_code(code, expected):
+    assert geoip._extract_country({"country": {"iso_code": code}}) == expected
+
+
+async def test_download_rejects_non_https_final_url(
+    db, tmp_path, aioclient_mock, freezer
+):
+    """A redirect that ends on plain HTTP is rejected; nothing is installed."""
+    freezer.move_to("2026-11-29 12:00:00")
+    aioclient_mock.get(URL_NOV, content=make_gz(tmp_path))
+    with patch(
+        "pytest_homeassistant.test_util.aiohttp.AiohttpClientMockResponse.url",
+        new_callable=PropertyMock,
+        return_value=URL("http://download.db-ip.com/free/x.mmdb.gz"),
+    ):
+        assert await db.async_update() is False
+    assert not db.loaded

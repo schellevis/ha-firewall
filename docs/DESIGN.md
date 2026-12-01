@@ -247,6 +247,14 @@ allowlisted AS is still blocked).
   rejects the stored options, `build_safe_settings` is used — unusable trusted
   networks are dropped, an unusable country list falls back to the default, an
   unusable duration to 60 minutes — and the hook is still installed.
+- **Provisional runtime.** A first setup (no runtime in `hass.data`) publishes a
+  provisional `FirewallRuntime` (settings from the stored options, switches on,
+  GeoIP not yet loaded) and installs the hook *before its first await*. The login
+  lock therefore holds while the GeoIP database and the unlock manager load, and
+  keeps holding if the setup then fails (`SETUP_ERROR`). The final runtime replaces
+  it in the publication turn and takes over its stats; the sensor still adds the
+  persisted count. A reload is unchanged (the old runtime enforces until the
+  publication turn); a teardown still removes the runtime (disable = allow).
 - `unlock_minutes` is clamped to 5–1440 server-side (flow, setup, grant time;
   review #15); the selector only limits the UI.
 - `async_migrate_entry` accepts version 1 and refuses newer versions (downgrade).
@@ -464,8 +472,14 @@ unlock after possible exposure. The replay record holds only `sha256(secret)[:16
 - Already-open websockets are not closed when a grant expires or a switch is turned on.
 - A grant is per IP address, not per person: everyone behind the same public
   address (CGNAT, hotel/office Wi-Fi) passes during the grant (review #19).
-- The unlock view answers 200 for the right id and 404 otherwise (review #25); with
-  a 256-bit id this is not a practical oracle.
+- The unlock view answers 200 for the right id and a 404 identical to aiohttp's own
+  (`404: Not Found`) otherwise (review #25); with a 256-bit id this is not a
+  practical oracle. It identifies the client exactly like the firewall
+  (`resolve_client`): an unidentified client gets 404 without any accounting.
+  Bodies are limited to 64 KiB, like HA's own unauthenticated auth views. The
+  view sets `request._client_max_size` itself before parsing the form, because
+  `HomeAssistantView.max_body_size` is only honoured from HA 2026.11 (on 2026.10.x
+  the general 16 MiB limit would apply; found by the Docker e2e on 2026.10.4).
 - A pass-through reverse proxy (client `X-Forwarded-For` forwarded unchanged) lets
   a client claim any single address; only the forwarded-chain rule above is
   enforced (review #1).
@@ -474,3 +488,15 @@ unlock after possible exposure. The replay record holds only `sha256(secret)[:16
   per-IP 429 slightly early (strict direction only).
 - Minor: the Dutch translation says "nood-release-URL"; "noodontgrendel-URL" reads better.
 - The compressed database download is buffered in memory (≤ 64 MiB).
+- Startup window: the HTTP server starts in bootstrap stage 0 (with `frontend`),
+  custom integrations in stage 2. Before `async_setup_entry` runs nothing is
+  enforced; from its first event-loop turn the provisional runtime enforces (see
+  "Configuration lifecycle"). Recovery/safe mode never load the integration.
+- GeoIP download: the final URL must be https; an http intermediate redirect hop
+  followed by an https final hop is not detected (redirects are still followed).
+- Out of scope, recorded from the 2026-11-30 review (functional changes): redacting
+  secret path segments (webhook ids, tokens) from `last_path`/logs/events; a
+  long-term budget for wrong TOTP codes (≈79 %/year at the 60/h hard cap with a
+  leaked URL); rejecting host bits and `/0` in trusted networks; putting the
+  authorization-code exchange on `/auth/token` under the login lock; reporting a
+  failed record write in the TOTP reset flow.

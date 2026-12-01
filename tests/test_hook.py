@@ -513,7 +513,7 @@ async def test_blocked_path_sanitized(
     for ch in ("\x1b", "\x0b", "\u2028"):
         assert ch not in path
     assert path.startswith("/api/x\\x1b[31m\\x0bFAKE\\u2028LINE")
-    assert len(path) <= 203
+    assert len(path) <= 200
     assert path.endswith("...")
     assert hass.data[DOMAIN].stats.last_path == path
     blocked = [r for r in caplog.records if "Blocked country request" in r.message]
@@ -548,3 +548,14 @@ async def test_global_emission_limit(
     await hass.async_block_till_done()
     assert len(events) == BLOCK_EMIT_LIMIT + 1
     assert any("20 further blocked requests" in r.message for r in caplog.records)
+
+
+async def test_unidentified_client_block_record(env, hass: HomeAssistant) -> None:
+    """A mixed chain is recorded as unidentified, not as the local hop."""
+    events = async_capture_events(hass, EVENT_BLOCKED)
+    resp = await env.get("/auth/providers", headers=_xff(f"{FOREIGN}, 10.0.0.1"))
+    assert resp.status == 403
+    await hass.async_block_till_done()
+    assert len(events) == 1
+    assert events[0].data["ip"] == "unidentified via 10.0.0.1"
+    assert hass.data[DOMAIN].stats.last_ip == "unidentified via 10.0.0.1"

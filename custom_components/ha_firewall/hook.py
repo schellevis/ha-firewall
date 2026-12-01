@@ -12,8 +12,8 @@ from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN, EVENT_BLOCKED, HOOK_INSTALLED_KEY
-from .rules import Rule, decide, parse_ip, sanitize
-from .unlock import UNLOCK_MANAGER_KEY
+from .rules import Rule, decide, parse_ip, resolve_client, sanitize
+from .unlock import UNLOCK_MANAGER_KEY, forwarded_for
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -61,12 +61,6 @@ def _never_unlocked(_ip: object) -> bool:
     return False
 
 
-def forwarded_for(request: web.Request) -> list[str]:
-    """Return the raw X-Forwarded-For entries of a request (all headers, in order)."""
-    headers = request.headers.getall(hdrs.X_FORWARDED_FOR, ())
-    return [addr for header in headers for addr in header.split(",")]
-
-
 def _build_middleware(hass: HomeAssistant) -> Callable[..., Awaitable[web.StreamResponse]]:
     """Create the firewall middleware bound to hass."""
 
@@ -83,6 +77,9 @@ def _build_middleware(hass: HomeAssistant) -> Callable[..., Awaitable[web.Stream
         mgr = hass.data.get(UNLOCK_MANAGER_KEY)
         geoip = rt.geoip
         asn_db = rt.asn_db
+        xff = (
+            forwarded_for(request) if hdrs.X_FORWARDED_FOR in request.headers else ()
+        )
         decision = decide(
             remote=request.remote,
             path=request.path,
@@ -100,19 +97,22 @@ def _build_middleware(hass: HomeAssistant) -> Callable[..., Awaitable[web.Stream
                 else None
             ),
             allowed_asns=s.allowed_asns,
-            forwarded_for=(
-                forwarded_for(request)
-                if hdrs.X_FORWARDED_FOR in request.headers
-                else ()
-            ),
+            forwarded_for=xff,
         )
         if decision.allowed:
             return await handler(request)
 
         rule = decision.rule
         assert rule is not None
-        ip = parse_ip(request.remote)
-        ip_str = str(ip) if ip is not None else "unknown"
+        client = resolve_client(request.remote, xff, s.trusted)
+        remote_ip = parse_ip(request.remote)
+        if client is not None:
+            ip_str = str(client)
+        elif remote_ip is not None:
+            # Mixed forwarded chain: the remote is an intermediate hop.
+            ip_str = f"unidentified via {remote_ip}"
+        else:
+            ip_str = "unknown"
         # Attacker-controlled values: escape control characters, bound length.
         path = sanitize(request.path)
         country = sanitize(decision.country, 8)

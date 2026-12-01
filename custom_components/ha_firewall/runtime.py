@@ -131,3 +131,6 @@ class FirewallRuntime:
     asn_db: GeoIPDatabase[AsnInfo] | None = None
     stats: BlockStats = field(default_factory=BlockStats)
     hook_installed: bool = True
+    # True for the runtime a first setup publishes before its first await;
+    # replaced by the final runtime in the setup's publication turn.
+    provisional: bool = False

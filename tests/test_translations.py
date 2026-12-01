@@ -44,3 +44,13 @@ def test_nl_has_the_same_placeholders_per_string() -> None:
     nl = _paths(_load("translations/nl.json"))
     for path, text in en.items():
         assert set(_PLACEHOLDER.findall(text)) == set(_PLACEHOLDER.findall(nl[path])), path
+
+
+def test_manifest_has_no_cloud_dependency() -> None:
+    """Setup must not wait for cloud: that only lengthens the startup window."""
+    manifest = json.loads(
+        (Path(__file__).parent.parent / "custom_components/ha_firewall/manifest.json")
+        .read_text(encoding="utf-8")
+    )
+    assert "cloud" not in manifest.get("after_dependencies", [])
+    assert "cloud" not in manifest.get("dependencies", [])

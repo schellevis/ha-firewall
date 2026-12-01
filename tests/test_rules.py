@@ -335,11 +335,23 @@ def test_sanitize(value, expected) -> None:
 def test_sanitize_bounded() -> None:
     out = sanitize("/" + "a" * 5000)
     assert out is not None
-    assert len(out) <= 203
+    assert len(out) == 200
     assert out.endswith("...")
     out = sanitize("\r" * 5000)
-    assert out is not None and len(out) <= 203
+    assert out is not None and len(out) <= 200
     assert "\r" not in out
+    assert out.endswith("...")
+
+
+def test_sanitize_exact_fit_not_cut() -> None:
+    text = "/" + "a" * 199
+    assert sanitize(text) == text
+    assert sanitize(text + "b") == text[:197] + "..."
+
+
+def test_sanitize_small_bound() -> None:
+    assert sanitize("abcdefghij", 8) == "abcde..."
+    assert sanitize("NL", 8) == "NL"
 
 
 # --- ASN parsing -------------------------------------------------------------

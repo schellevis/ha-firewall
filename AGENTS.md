@@ -15,17 +15,17 @@ TOTP unlock via a secret URL, two switches and a blocked-requests sensor. See
 - `custom_components/ha_firewall/` — the integration.
   - `const.py` — shared constants (domain, config keys, defaults, login/unlock paths, limits, GeoIP and ASN URLs/paths, the `HOSTING_ASNS` advisory table, event and issue ids). Module-private tuning constants live in their module (e.g. `geoip.py` size limits and sentinels, `unlock.py` TOTP step and tracking caps).
   - `rules.py` — pure, I/O-free decision logic (`decide`, `parse_ip`, `parse_networks`, `is_login_path`, `is_unlock_path`). Its only Home Assistant import is `homeassistant.util.network.is_local`.
-  - `runtime.py` — shared mutable runtime state (`FirewallRuntime`, immutable `FirewallSettings`, `BlockStats`).
-  - `hook.py` — the aiohttp request middleware, its install (`install_hook`) and the middleware-order self-check (`hook_order_ok`); the middleware does no per-request I/O and no executor jobs.
-  - `unlock.py` — TOTP verification, the unlock view, the grant/limiter/persistence `UnlockManager`, and the HA native ban-accounting adapter `async_count_native_failure`.
-  - `geoip.py` — DB-IP Lite MMDB download, validation, atomic swap and cached lookup for the country and ASN databases (`DatabaseKind`).
+  - `runtime.py` — shared mutable runtime state (`FirewallRuntime`, immutable `FirewallSettings`, `BlockStats`). `FirewallRuntime.provisional` marks the runtime a first setup publishes before its first await.
+  - `hook.py` — the aiohttp request middleware, its install (`install_hook`) and the middleware-order self-check (`hook_order_ok`); the middleware does no per-request I/O and no executor jobs. It re-imports `forwarded_for` from `unlock.py` (`from .hook import forwarded_for` still resolves).
+  - `unlock.py` — TOTP verification, the unlock view, the grant/limiter/persistence `UnlockManager`, the HA native ban-accounting adapter `async_count_native_failure`, and `forwarded_for` (defined here so this module does not import `hook.py`).
+  - `geoip.py` — DB-IP Lite MMDB download, validation, atomic swap and cached lookup for the country and ASN databases (`DatabaseKind`). `lookup` returns `None` instead of raising on a corrupt record (`InvalidDatabaseError`, `RecursionError`) and when a country code is not two ASCII letters. A download is rejected when the final URL scheme is not `https`; an http intermediate redirect hop followed by an https final hop is not detected.
   - `config_flow.py` — config + options flows (settings and TOTP enrollment/reset).
   - `switch.py`, `sensor.py` — the two switches and the blocked-today sensor.
   - `__init__.py` — integration setup/unload/remove wiring.
   - `strings.json`, `translations/en.json`, `translations/nl.json` — UI strings.
-  - `manifest.json` — integration manifest (`single_config_entry: true`, `config_flow: true`).
+  - `manifest.json` — integration manifest (`single_config_entry: true`, `config_flow: true`). `dependencies` is `http` only; there is no `after_dependencies` (setup does not wait for `cloud`).
 - `hacs.json` — HACS metadata (min Home Assistant `2026.10.0`).
-- `docs/DESIGN.md` — design decisions, verified upstream facts and pitfalls. **Read it before changing `hook.py` or `unlock.py`.**
+- `docs/DESIGN.md` — design decisions, verified upstream facts and pitfalls. **Read it before changing `hook.py`, `unlock.py`, `__init__.py`, or `geoip.py`.**
 - `docs/TESTING.md` — test overview, test-harness pitfalls, end-to-end test.
 - `scripts/e2e/` — end-to-end test against a real Home Assistant 2026.10.4 container (needs Docker).
 - `tests/` — pytest suite (`pytest-homeassistant`, Home Assistant's own test package).
@@ -72,6 +72,11 @@ Do not add network access to tests: the GeoIP download is exercised via the
 - Settings are immutable and swapped in a single assignment so enforcement
   continues uninterrupted on options changes; options are applied in place (no
   reload).
+- A first setup with no runtime in `hass.data` publishes a provisional
+  `FirewallRuntime` (`provisional=True`, settings from the stored options, both
+  switches on) and calls `install_hook` before its first `await`. If that setup
+  then fails, the provisional runtime stays and the login lock keeps enforcing.
+  A reload does not publish a provisional runtime.
 - Log hygiene (security-critical): never log the unlock id, unlock path, TOTP
   code, secret or `User-Agent`, and never trigger reverse DNS. Wrong codes on
   the valid unlock id feed Home Assistant's native ban accounting via

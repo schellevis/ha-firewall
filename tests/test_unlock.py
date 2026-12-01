@@ -284,7 +284,7 @@ async def test_wrong_id_404(hass: HomeAssistant, hass_client_no_auth) -> None:
     for _ in range(10):
         resp = await client.get("/api/ha_firewall/unlock/nope")
         assert resp.status == 404
-        assert await resp.text() == "Not found"
+        assert await resp.text() == "404: Not Found"
         resp = await client.post("/api/ha_firewall/unlock/nope", data={"code": "1"})
         assert resp.status == 404
     assert _failed(hass) == 0
@@ -852,4 +852,62 @@ async def test_unidentified_client_404(hass: HomeAssistant) -> None:
     request.post.assert_not_called()
     assert not mgr._ip_failures
     assert not mgr._global_failures
+    assert _failed(hass) == 0
+
+
+async def test_mixed_chain_unlock_404_no_accounting(
+    hass: HomeAssistant, hass_client_no_auth
+) -> None:
+    """A client the firewall cannot identify cannot unlock (or ban) a local hop."""
+    rt, mgr = await _setup(hass, threshold=1)
+    client = await hass_client_no_auth()
+    mixed = {"X-Forwarded-For": f"{FOREIGN}, 10.0.0.1"}
+    assert (await client.get(URL, headers=mixed)).status == 404
+    resp = await client.post(
+        URL, data={"code": _code(SECRET, _now())}, headers=mixed
+    )
+    assert resp.status == 404
+    assert not mgr._ip_failures
+    assert _failed(hass, "10.0.0.1") == 0
+    assert not hass.http.app[KEY_BAN_MANAGER].ip_bans_lookup
+    assert not mgr.is_unlocked(ip_address("10.0.0.1"))
+
+
+async def test_wrong_id_looks_like_unknown_url(
+    hass: HomeAssistant, hass_client_no_auth
+) -> None:
+    """A wrong id is indistinguishable from a route that does not exist."""
+    await _setup(hass)
+    client = await hass_client_no_auth()
+    wrong = await client.get("/api/ha_firewall/unlock/nope")
+    unknown = await client.get("/api/hafw_does_not_exist")
+    assert wrong.status == unknown.status == 404
+    assert await wrong.text() == await unknown.text()
+    assert wrong.content_type == unknown.content_type
+
+
+async def test_unlock_body_limit(hass: HomeAssistant, hass_client_no_auth) -> None:
+    """The unauthenticated unlock view reads at most 64 KiB."""
+    _rt, mgr = await _setup(hass, threshold=1)
+    client = await hass_client_no_auth()
+    resp = await client.post(URL, data={"code": "1" * (70 * 1024)})
+    assert resp.status == 413
+    assert not mgr._ip_failures
+    assert _failed(hass) == 0
+
+
+async def test_unlock_body_limit_without_ha_view_support(
+    hass: HomeAssistant, hass_client_no_auth
+) -> None:
+    """The 64 KiB limit holds even where HA ignores `max_body_size` (2026.10.x).
+
+    `HomeAssistantView.max_body_size` only exists from HA 2026.11; on older
+    releases the view must still cap the body itself before parsing it.
+    """
+    _rt, mgr = await _setup(hass, threshold=1)
+    client = await hass_client_no_auth()
+    with patch.object(UnlockView, "max_body_size", None):
+        resp = await client.post(URL, data={"code": "1" * (70 * 1024)})
+    assert resp.status == 413
+    assert not mgr._ip_failures
     assert _failed(hass) == 0

@@ -46,14 +46,25 @@ class _Rejected(Exception):
 
 
 def _extract_country(rec: object) -> str | None:
-    """Return the upper-case ISO country code of a record; never raises."""
+    """Return the upper-case ISO country code of a record; never raises.
+
+    Anything but two ASCII letters is treated as unknown: the code ends up in
+    notifications, events and logs.
+    """
     if not isinstance(rec, dict):
         return None
     country = rec.get("country")
     if not isinstance(country, dict):
         return None
     code = country.get("iso_code")
-    return code.upper() if isinstance(code, str) else None
+    if (
+        not isinstance(code, str)
+        or len(code) != 2
+        or not code.isascii()
+        or not code.isalpha()
+    ):
+        return None
+    return code.upper()
 
 
 def _extract_asn(rec: object) -> AsnInfo | None:
@@ -240,6 +251,7 @@ class GeoIPDatabase[T]:
         self._listeners: list[Callable[[], None]] = []
         self._lock = asyncio.Lock()
         self._generation = 0
+        self._corrupt_warned = False
 
     @property
     def loaded(self) -> bool:
@@ -270,6 +282,7 @@ class GeoIPDatabase[T]:
         self._reader = reader
         self._month = month
         self._cache = OrderedDict()
+        self._corrupt_warned = False
         if old is not None:
             old.close()
         self._notify()
@@ -389,6 +402,11 @@ class GeoIPDatabase[T]:
             headers={"User-Agent": GEOIP_USER_AGENT},
             timeout=aiohttp.ClientTimeout(total=120),
         ) as resp:
+            if resp.url.scheme != "https":
+                # Redirects are followed; the transport guarantee must hold for
+                # the final hop too. (An http intermediate hop followed by an
+                # https final hop is not detected: documented limitation.)
+                raise _Rejected("download did not end on https")
             if resp.status == 404:
                 return None
             if resp.status != 200:
@@ -426,6 +444,17 @@ class GeoIPDatabase[T]:
             result = self._kind.extract(reader.get(key))
         except (ValueError, AttributeError, TypeError):
             result = None
+        except (maxminddb.InvalidDatabaseError, RecursionError):
+            # A corrupt record must not escape into the request middleware
+            # (HTTP 500). Unknown is the strict answer for the country filter.
+            result = None
+            if not self._corrupt_warned:
+                self._corrupt_warned = True
+                _LOGGER.warning(
+                    "HA Firewall: the %s database contains a corrupt record; "
+                    "affected addresses are treated as unknown",
+                    self._kind.label,
+                )
         cache[key] = result
         if len(cache) > CACHE_SIZE:
             cache.popitem(last=False)
