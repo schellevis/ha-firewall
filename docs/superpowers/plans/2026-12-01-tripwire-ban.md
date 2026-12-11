@@ -1,5 +1,7 @@
 # Tripwire Ban Implementation Plan
 
+> **Superseded** by `docs/superpowers/plans/2026-12-11-jail.md` (own jail instead of `ip_bans.yaml`, no banned-request observer). Kept for its history; do not execute.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Ban (in Home Assistant's own `ip_bans.yaml`) every non-local, non-trusted client on its first request for a path HA never serves, and keep logging requests that still arrive from banned addresses.
