@@ -136,6 +136,14 @@ without one (the 7 AbuseIPDB checks are skipped; the key-dependent total was not
 key: 84/84 on 2026.12.0b3 and on 2026.10.4 (2026.10.4 also 76/76 before the callback
 stage was added).
 
+With an AbuseIPDB key on 2026-12-13 (2026.10.4) the run was 87/89: AbuseIPDB answered
+the `blacklist` download with HTTP 429 (the key's daily `blacklist` quota was already
+used; the key check on save uses `/check` and passed), so "downloaded and stored" and
+"found an address only on this list" failed. The integration logged the 429 with the
+list id only, and the key appeared in no log. When a later list gives no probe, the
+final list-row check now selects the probe's own list again and waits for the index
+rebuild (a few seconds) with the country filter off.
+
 Requirements and notes:
 
 - `docker` CLI with access to a daemon; network access for the images and for the

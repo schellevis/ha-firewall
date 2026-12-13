@@ -569,6 +569,12 @@ def main():
     if probe:
         last_id, ip = list(probe.items())[-1]
         host("POST", "/api/services/switch/turn_off", "json", {"entity_id": "switch.ha_firewall_country_filter"}, bearer=access)
+        if last_id != sources[-1]:
+            # A later list (e.g. AbuseIPDB on a 429) gave no probe and is the one
+            # selected now: select the probe's own list again. It is read from disk
+            # and the index rebuilt in the executor, so allow a few seconds.
+            select([last_id], with_key=(last_id == "abuseipdb"))
+            wait_for(lambda: client("GET", "/api/", xff=ip, bearer=nl_access)["status"] == 403, timeout=60, step=2)
         r = client("GET", "/api/", xff=ip, bearer=nl_access)
         expect(f"{last_id}: still blocked with the country filter off (list row)", r["status"] == 403, r)
         host("POST", "/api/services/switch/turn_off", "json", {"entity_id": "switch.ha_firewall_threat_lists"}, bearer=access)
