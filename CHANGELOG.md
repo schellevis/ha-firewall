@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.1 — 2026-12-13
 
 - The front-door switch is now named "Nabu Casa gatekeeper" (Dutch: "Nabu Casa-poortwachter"). Its entity id stays `switch.ha_firewall_front_door`, also on new installs.
 - The callback switch is now named "Country filter ignores webhooks and assistants" (Dutch: "Landenfilter negeert webhooks en assistenten"). Its entity id stays `switch.ha_firewall_callbacks_bypass_country_filter`, also on new installs.
