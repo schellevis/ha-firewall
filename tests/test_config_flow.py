@@ -10,7 +10,7 @@ import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from homeassistant.config_entries import SOURCE_USER
+from homeassistant.config_entries import SOURCE_USER, ConfigEntryDisabler
 from multidict import CIMultiDict
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
@@ -22,8 +22,13 @@ import pytest
 
 from custom_components.ha_firewall.const import (
     CONF_ALLOWED_ASNS,
+    CONF_ABUSEIPDB_KEY,
     CONF_ALLOWED_COUNTRIES,
+    CONF_FRONT_DOOR_COUNTRY,
+    CONF_IPSUM_MIN_SCORE,
+    CONF_JAIL_DAYS,
     CONF_LOG_BLOCKED,
+    CONF_THREAT_LISTS,
     CONF_TOTP_SECRET,
     CONF_TRUSTED_NETWORKS,
     CONF_UNLOCK_ID,
@@ -46,9 +51,15 @@ USER_INPUT = {
 @pytest.fixture(autouse=True)
 def _no_network():
     """The GeoIP download never touches the network."""
-    with patch(
-        "custom_components.ha_firewall.geoip.GeoIPDatabase.async_update",
-        AsyncMock(return_value=False),
+    with (
+        patch(
+            "custom_components.ha_firewall.geoip.GeoIPDatabase.async_update",
+            AsyncMock(return_value=False),
+        ),
+        patch(
+            "custom_components.ha_firewall.threatlists.ThreatLists.async_refresh",
+            AsyncMock(),
+        ),
     ):
         yield
 
@@ -79,7 +90,9 @@ async def test_user_step_defaults(hass: HomeAssistant) -> None:
         CONF_ALLOWED_COUNTRIES: ["NL"],
         CONF_TRUSTED_NETWORKS: [],
         CONF_UNLOCK_MINUTES: 60,
+        CONF_JAIL_DAYS: 30,
         CONF_ALLOWED_ASNS: [],
+        CONF_FRONT_DOOR_COUNTRY: False,
     }
 
 
@@ -147,7 +160,9 @@ async def test_full_flow_creates_entry(hass: HomeAssistant) -> None:
         CONF_ALLOWED_COUNTRIES: ["NL", "DE"],
         CONF_TRUSTED_NETWORKS: ["192.0.2.0/24"],
         CONF_UNLOCK_MINUTES: 30,
+        CONF_JAIL_DAYS: 30,
         CONF_ALLOWED_ASNS: [],
+        CONF_FRONT_DOOR_COUNTRY: False,
     }
     await hass.async_block_till_done()
     rt = hass.data[DOMAIN]
@@ -213,7 +228,12 @@ async def test_options_menu(hass: HomeAssistant) -> None:
     entry = await _entry(hass)
     result = await hass.config_entries.options.async_init(entry.entry_id)
     assert result["type"] is FlowResultType.MENU
-    assert result["menu_options"] == ["settings", "check_connection", "reset_unlock"]
+    assert result["menu_options"] == [
+        "settings",
+        "threat_lists",
+        "check_connection",
+        "reset_unlock",
+    ]
 
 
 async def test_options_settings_in_place(hass: HomeAssistant) -> None:
@@ -241,13 +261,30 @@ async def test_options_settings_in_place(hass: HomeAssistant) -> None:
         CONF_ALLOWED_COUNTRIES: ["NL", "DE"],
         CONF_TRUSTED_NETWORKS: ["192.0.2.0/24"],
         CONF_UNLOCK_MINUTES: 30,
+        CONF_JAIL_DAYS: 30,
         CONF_ALLOWED_ASNS: [],
+        CONF_FRONT_DOOR_COUNTRY: False,
     }
     assert hass.data[DOMAIN] is rt
     assert rt.settings.allowed_countries == frozenset({"NL", "DE"})
     assert rt.settings.unlock_minutes == 30
     assert len(rt.settings.trusted) == 1
     assert hass.data[UNLOCK_MANAGER_KEY] is mgr
+
+
+async def test_settings_shows_and_saves_front_door_country(hass: HomeAssistant) -> None:
+    """The settings step offers the front-door country option, default off."""
+    entry = await _entry(hass)
+    result = await _open_settings(hass, entry)
+    defaults = {str(k): k.default() for k in result["data_schema"].schema}
+    assert defaults[CONF_FRONT_DOOR_COUNTRY] is False
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {**USER_INPUT, CONF_FRONT_DOOR_COUNTRY: True}
+    )
+    await hass.async_block_till_done()
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert entry.options[CONF_FRONT_DOOR_COUNTRY] is True
+    assert hass.data[DOMAIN].settings.front_door_country is True
 
 
 async def test_options_settings_errors(hass: HomeAssistant) -> None:
@@ -716,3 +753,205 @@ async def test_check_connection_remote_ui_no_entry(hass: HomeAssistant) -> None:
     with patch("custom_components.ha_firewall.config_flow.active", return_value=None):
         ph = (await _open_check(hass, entry))["description_placeholders"]
     assert ph["remote_ui"] == "—"
+
+
+async def test_settings_jail_days(hass: HomeAssistant) -> None:
+    entry = await _entry(hass)
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {"next_step_id": "settings"}
+    )
+    defaults = {str(k): k.default() for k in result["data_schema"].schema}
+    assert defaults[CONF_JAIL_DAYS] == 30
+    # The selector caps the UI at 3650 (HA rejects larger values before the
+    # step runs); submit a valid non-default boundary.
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {**USER_INPUT, CONF_JAIL_DAYS: 3650}
+    )
+    await hass.async_block_till_done()
+    assert entry.options[CONF_JAIL_DAYS] == 3650
+    assert hass.data[DOMAIN].settings.jail_days == 3650
+
+
+@pytest.mark.parametrize(
+    ("days", "expected"), [(99999, 3650), (-3, 0), (0, 0), ("12", 12), ("x", 30)]
+)
+def test_validate_settings_clamps_jail_days(days, expected) -> None:
+    """API writes cannot store an out-of-range jail duration."""
+    from custom_components.ha_firewall.config_flow import _validate_settings
+
+    cleaned, errors = _validate_settings(
+        {
+            CONF_ALLOWED_COUNTRIES: ["NL"],
+            CONF_TRUSTED_NETWORKS: [],
+            CONF_UNLOCK_MINUTES: 60,
+            CONF_JAIL_DAYS: days,
+        }
+    )
+    assert errors == {}
+    assert cleaned[CONF_JAIL_DAYS] == expected
+
+
+async def test_check_connection_reports_the_jail(hass: HomeAssistant) -> None:
+    entry = await _entry(hass)
+    rt = hass.data[DOMAIN]
+    rt.geoip = _FakeGeoIP({"34.77.83.204": "NL"})
+    ph = await _check_placeholders(hass, entry, "34.77.83.204")
+    assert ph["tripwire"] == "❌" and ph["jailed"] == "❌"
+    assert ph["jail_category"] == ph["jail_since"] == ph["jail_until"] == "—"
+
+    rt.tripwire = True
+    now = dt_util.utcnow()
+    # Expired entry: reported as not jailed, and peek leaves it in place.
+    past = now - timedelta(days=2)
+    for _ in range(2):
+        rt.jail.hit(ip_address("34.77.83.204"), category="vcs", country="NL", days=1, now=past)
+    ph = await _check_placeholders(hass, entry, "34.77.83.204")
+    assert ph["jailed"] == "❌" and ph["jail_until"] == "—"
+    assert len(rt.jail._entries) == 1
+
+    # Permanent entry.
+    rt.jail.release_all()
+    for _ in range(2):
+        rt.jail.hit(ip_address("34.77.83.204"), category="env", country="NL", days=0, now=now)
+    ph = await _check_placeholders(hass, entry, "34.77.83.204")
+    assert ph["tripwire"] == "✅" and ph["jailed"] == "✅" and ph["jail_until"] == "∞"
+    assert ph["jail_category"] == "env"
+    assert ph["jail_since"] == dt_util.as_local(now).strftime("%Y-%m-%d %H:%M")
+    assert ph["access_result"] == "⛔" and ph["login_result"] == "⛔"
+
+    # Finite entry.
+    rt.jail.release_all()
+    for _ in range(2):
+        rt.jail.hit(ip_address("34.77.83.204"), category="php", country="NL", days=7, now=now)
+    ph = await _check_placeholders(hass, entry, "34.77.83.204")
+    assert ph["jail_until"] == dt_util.as_local(now + timedelta(days=7)).strftime(
+        "%Y-%m-%d %H:%M"
+    )
+
+
+async def test_check_connection_jail_keys_without_runtime(hass: HomeAssistant) -> None:
+    """Without an enabled entry every jail placeholder is the dash."""
+    entry = await _entry(hass)
+    await hass.config_entries.async_set_disabled_by(entry.entry_id, ConfigEntryDisabler.USER)
+    await hass.async_block_till_done()
+    # A disabled entry cannot open its options flow; call the helper directly.
+    from custom_components.ha_firewall.config_flow import FirewallOptionsFlow
+
+    flow = FirewallOptionsFlow()
+    flow.hass = hass
+    ph = flow._connection_placeholders()
+    for key in ("tripwire", "jailed", "jail_category", "jail_since", "jail_until"):
+        assert ph[key] == "—"
+
+
+# --- threat lists options --------------------------------------------------------
+
+KEY = "test-key-0123456789"
+CHECK_URL = "https://api.abuseipdb.com/api/v2/check"
+
+
+async def _open_lists(hass: HomeAssistant, entry):
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    assert "threat_lists" in result["menu_options"]
+    return await hass.config_entries.options.async_configure(
+        result["flow_id"], {"next_step_id": "threat_lists"}
+    )
+
+
+async def test_threat_lists_step_defaults_and_save(hass: HomeAssistant) -> None:
+    entry = await _entry(hass)
+    result = await _open_lists(hass, entry)
+    defaults = {str(k): k.default() for k in result["data_schema"].schema if callable(getattr(k, "default", None))}
+    assert defaults[CONF_THREAT_LISTS] == []
+    assert defaults[CONF_IPSUM_MIN_SCORE] == 2
+    assert CONF_ABUSEIPDB_KEY not in defaults or defaults[CONF_ABUSEIPDB_KEY] == ""
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {CONF_THREAT_LISTS: ["ipsum", "blocklist_de"], CONF_IPSUM_MIN_SCORE: 1}
+    )
+    await hass.async_block_till_done()
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert entry.options[CONF_THREAT_LISTS] == ["blocklist_de", "ipsum"]
+    assert entry.options[CONF_IPSUM_MIN_SCORE] == 1
+    assert entry.options[CONF_ALLOWED_COUNTRIES] == ["NL"]  # settings kept
+
+
+async def test_abuseipdb_requires_a_key(hass: HomeAssistant) -> None:
+    entry = await _entry(hass)
+    result = await _open_lists(hass, entry)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {CONF_THREAT_LISTS: ["abuseipdb"], CONF_ABUSEIPDB_KEY: ""}
+    )
+    assert result["errors"] == {"base": "abuseipdb_key_required"}
+
+
+@pytest.mark.parametrize(
+    ("status", "error"), [(401, "invalid_api_key"), (403, "invalid_api_key"), (500, "abuseipdb_unreachable")]
+)
+async def test_abuseipdb_key_checked(hass, aioclient_mock, status, error) -> None:
+    entry = await _entry(hass)
+    aioclient_mock.get(CHECK_URL, status=status)
+    result = await _open_lists(hass, entry)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {CONF_THREAT_LISTS: ["abuseipdb"], CONF_ABUSEIPDB_KEY: KEY}
+    )
+    assert result["errors"] == {"base": error}
+    assert KEY not in str(result)
+
+
+async def test_valid_key_saved_and_never_prefilled(hass, aioclient_mock) -> None:
+    entry = await _entry(hass)
+    aioclient_mock.get(CHECK_URL, json={"data": {"ipAddress": "8.8.8.8"}})
+    result = await _open_lists(hass, entry)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {CONF_THREAT_LISTS: ["abuseipdb"], CONF_ABUSEIPDB_KEY: KEY}
+    )
+    await hass.async_block_till_done()
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert entry.options[CONF_ABUSEIPDB_KEY] == KEY
+    _m, url, _d, headers = aioclient_mock.mock_calls[0]
+    assert headers["Key"] == KEY and str(url).startswith(CHECK_URL)
+    # Reopen: the key is not shown; submitting empty keeps it without a new check.
+    result = await _open_lists(hass, entry)
+    assert KEY not in str(result)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {CONF_THREAT_LISTS: ["abuseipdb"], CONF_ABUSEIPDB_KEY: ""}
+    )
+    await hass.async_block_till_done()
+    assert entry.options[CONF_ABUSEIPDB_KEY] == KEY
+    assert aioclient_mock.call_count == 1
+
+
+async def test_settings_step_keeps_threat_list_options(hass: HomeAssistant) -> None:
+    entry = await _entry(hass)
+    hass.config_entries.async_update_entry(
+        entry, options={**entry.options, CONF_THREAT_LISTS: ["ipsum"], CONF_ABUSEIPDB_KEY: KEY}
+    )
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {"next_step_id": "settings"}
+    )
+    result = await hass.config_entries.options.async_configure(result["flow_id"], USER_INPUT)
+    await hass.async_block_till_done()
+    assert entry.options[CONF_THREAT_LISTS] == ["ipsum"]
+    assert entry.options[CONF_ABUSEIPDB_KEY] == KEY
+
+
+async def test_check_connection_reports_lists(hass: HomeAssistant) -> None:
+    entry = await _entry(hass)
+    rt = hass.data[DOMAIN]
+    rt.geoip = _FakeGeoIP({"45.155.205.233": "NL"})
+
+    class _Lists:
+        def lookup_id(self, ip):
+            return "ipsum" if str(ip) == "45.155.205.233" else None
+
+        def listed_ids(self, ip):
+            return ("blocklist_de", "ipsum") if str(ip) == "45.155.205.233" else ()
+
+    rt.threat = _Lists()
+    ph = await _check_placeholders(hass, entry, "45.155.205.233")
+    assert ph["threat_lists"] == "✅" and ph["listed"] == "blocklist_de, ipsum"
+    assert ph["access_result"] == "⛔"
+    ph = await _check_placeholders(hass, entry, "34.77.83.205")
+    assert ph["listed"] == "—"

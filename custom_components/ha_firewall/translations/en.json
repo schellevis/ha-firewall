@@ -8,10 +8,14 @@
           "allowed_countries": "Allowed countries",
           "allowed_asns": "Networks (AS numbers) that bypass the country filter",
           "trusted_networks": "Trusted networks (IP or CIDR)",
-          "unlock_minutes": "Emergency unlock duration (minutes)"
+          "unlock_minutes": "Emergency unlock duration (minutes)",
+          "jail_days": "Jail duration (days)",
+          "front_door_country": "Apply the country filter at the Nabu Casa front door"
         },
         "data_description": {
-          "allowed_asns": "For example AS1136 for your mobile carrier. Addresses in these networks pass the country filter even when their location is wrong; the login page stays blocked for them. Avoid cloud and hosting networks."
+          "allowed_asns": "For example AS1136 for your mobile carrier. Addresses in these networks pass the country filter even when their location is wrong; the login page stays blocked for them. Avoid cloud and hosting networks.",
+          "jail_days": "How long an address stays jailed after repeated requests for paths Home Assistant never serves (only while the Tripwire switch is on). 0 = permanent. Changes apply to new entries only.",
+          "front_door_country": "Blocks Remote UI connections from countries that are not allowed before Home Assistant's TLS handshake. Warning: from abroad the unlock page is then unreachable over Nabu Casa; use a direct connection or another network."
         }
       },
       "totp": {
@@ -38,6 +42,7 @@
         "title": "HA Firewall options",
         "menu_options": {
           "settings": "Settings",
+          "threat_lists": "Threat lists",
           "check_connection": "Check my connection",
           "reset_unlock": "Reset emergency unlock"
         }
@@ -48,15 +53,31 @@
           "allowed_countries": "Allowed countries",
           "allowed_asns": "Networks (AS numbers) that bypass the country filter",
           "trusted_networks": "Trusted networks (IP or CIDR)",
-          "unlock_minutes": "Emergency unlock duration (minutes)"
+          "unlock_minutes": "Emergency unlock duration (minutes)",
+          "jail_days": "Jail duration (days)",
+          "front_door_country": "Apply the country filter at the Nabu Casa front door"
         },
         "data_description": {
-          "allowed_asns": "For example AS1136 for your mobile carrier. Addresses in these networks pass the country filter even when their location is wrong; the login page stays blocked for them. Avoid cloud and hosting networks."
+          "allowed_asns": "For example AS1136 for your mobile carrier. Addresses in these networks pass the country filter even when their location is wrong; the login page stays blocked for them. Avoid cloud and hosting networks.",
+          "jail_days": "How long an address stays jailed after repeated requests for paths Home Assistant never serves (only while the Tripwire switch is on). 0 = permanent. Changes apply to new entries only.",
+          "front_door_country": "Blocks Remote UI connections from countries that are not allowed before Home Assistant's TLS handshake. Warning: from abroad the unlock page is then unreachable over Nabu Casa; use a direct connection or another network."
+        }
+      },
+      "threat_lists": {
+        "title": "Threat lists",
+        "description": "Optional downloaded lists of recently reported attacking addresses. A listed address gets a 403, except from your local or trusted networks and while it is unlocked. Nothing is downloaded until you select a list. Lists catch recently reported attackers; scanners that rotate cloud addresses are better caught by the Tripwire switch (jail). AbuseIPDB needs your own free API key (abuseipdb.com → Account → API); it is stored in Home Assistant's configuration and sent only to AbuseIPDB.",
+        "data": {
+          "threat_lists": "Lists",
+          "abuseipdb_key": "AbuseIPDB API key (leave empty to keep the current key)",
+          "ipsum_min_score": "IPsum minimum score"
+        },
+        "data_description": {
+          "ipsum_min_score": "Number of independent blocklists an address must be on. 2 is the default; 1 is aggressive (about four times as many addresses, more false positives)."
         }
       },
       "check_connection": {
         "title": "Check my connection",
-        "description": "What the firewall sees and decides for the browser you are using now. Nothing is changed.\n\n**IP address:** `{ip}`\n**Country:** {country} (database: {geoip}; allowed: {allowed})\n**Network:** {asn} (AS database: {asn_db}; on the AS allowlist: {asn_allowed})\n\nLocal network: {local}\nTrusted network: {trusted}\nTemporarily unlocked: {unlocked}\nVia Nabu Casa Remote UI: {remote_ui}\n\nLogin lock on: {login_lock}\nCountry filter on: {country_filter}\n\n**Login page reachable from here:** {login_result}\n**Rest of Home Assistant reachable from here:** {access_result}\n\nCountry — means the database does not know this address (for example Tailscale/CGNAT 100.64.0.0/10 or a VPN or custom Docker subnet). If this is your own network and it is blocked, add it to the trusted networks under Settings. The IP address is the one Home Assistant sees: behind a reverse proxy or Docker port mapping that may be the proxy, not you. Network — means the AS is unknown or the AS database is not loaded; it is only downloaded while the AS allowlist is not empty. To find your carrier's AS number, look up your public address with a whois/ASN lookup service while connected through that carrier."
+        "description": "What the firewall sees and decides for the browser you are using now. Nothing is changed.\n\n**IP address:** `{ip}`\n**Country:** {country} (database: {geoip}; allowed: {allowed})\n**Network:** {asn} (AS database: {asn_db}; on the AS allowlist: {asn_allowed})\n\nLocal network: {local}\nTrusted network: {trusted}\nTemporarily unlocked: {unlocked}\nVia Nabu Casa Remote UI: {remote_ui}\n\nLogin lock on: {login_lock}\nCountry filter on: {country_filter}\nTripwire on: {tripwire}\nJailed: {jailed} (category {jail_category}, since {jail_since}, until {jail_until})\nThreat lists on: {threat_lists}\nOn lists: {listed}\n\n**Login page reachable from here:** {login_result}\n**Rest of Home Assistant reachable from here:** {access_result}\n\nCountry — means the database does not know this address (for example Tailscale/CGNAT 100.64.0.0/10 or a VPN or custom Docker subnet). If this is your own network and it is blocked, add it to the trusted networks under Settings. The IP address is the one Home Assistant sees: behind a reverse proxy or Docker port mapping that may be the proxy, not you. Network — means the AS is unknown or the AS database is not loaded; it is only downloaded while the AS allowlist is not empty. To find your carrier's AS number, look up your public address with a whois/ASN lookup service while connected through that carrier."
       },
       "reset_unlock": {
         "title": "Reset emergency unlock",
@@ -70,7 +91,10 @@
       "invalid_network": "One of the trusted networks is not a valid IP address or CIDR network.",
       "invalid_asn": "One of the AS numbers is not valid. Use a number such as 1136 or AS1136.",
       "no_countries": "Select at least one allowed country.",
-      "invalid_code": "Invalid code. Try again."
+      "invalid_code": "Invalid code. Try again.",
+      "abuseipdb_key_required": "Enter your AbuseIPDB API key to use the AbuseIPDB list.",
+      "invalid_api_key": "AbuseIPDB refused this API key.",
+      "abuseipdb_unreachable": "AbuseIPDB could not be reached to check the key. Try again later."
     }
   },
   "entity": {
@@ -86,6 +110,15 @@
       },
       "callback_exemption": {
         "name": "Callbacks bypass country filter"
+      },
+      "tripwire": {
+        "name": "Tripwire"
+      },
+      "threat_lists": {
+        "name": "Threat lists"
+      },
+      "front_door": {
+        "name": "Front door"
       },
       "log_blocked": {
         "name": "Log blocked requests"
@@ -121,6 +154,59 @@
     "hosting_asn_allowed": {
       "title": "HA Firewall AS allowlist contains hosting networks",
       "description": "The AS allowlist contains cloud or hosting networks: {asns}. Anyone who rents a server in these networks passes the country filter (not the login lock). Remove them under Settings unless you really need them. Only well-known providers are recognised; no warning does not mean a network is safe."
+    },
+    "threat_list_unavailable": {
+      "title": "HA Firewall threat list unavailable",
+      "description": "These selected threat lists could not be downloaded or validated yet: {lists}. Until they are available they block nothing; the other rules keep working. Check the log for the reason (network, size or format)."
+    },
+    "threat_list_stale": {
+      "title": "HA Firewall threat list out of date",
+      "description": "These threat lists have not been refreshed for more than three days: {lists}. They are still used, but they no longer reflect recent attackers."
+    },
+    "abuseipdb_key_invalid": {
+      "title": "HA Firewall: AbuseIPDB key refused",
+      "description": "AbuseIPDB refused the API key. The AbuseIPDB list is no longer refreshed until you enter a valid key under Configure → Threat lists."
+    },
+    "front_door_unavailable": {
+      "title": "Front door could not attach",
+      "description": "The Nabu Casa Remote UI connection has an unexpected internal structure (probably after a Home Assistant Cloud update), so the front door is not active. The firewall still protects every HTTP request. Turn the front door switch off to dismiss this, and check for an HA Firewall update."
+    }
+  },
+  "services": {
+    "jail_release": {
+      "name": "Release from jail",
+      "description": "Removes an address (an IPv6 address releases its /64) or every address from the HA Firewall jail.",
+      "fields": {
+        "ip": {
+          "name": "IP address",
+          "description": "Address to release."
+        },
+        "all": {
+          "name": "All",
+          "description": "Release every jailed address."
+        }
+      }
+    },
+    "jail_list": {
+      "name": "List jail",
+      "description": "Returns the addresses currently in the HA Firewall jail."
+    }
+  },
+  "exceptions": {
+    "not_active": {
+      "message": "HA Firewall is not set up or is disabled."
+    },
+    "invalid_ip": {
+      "message": "Give one valid IP address, or set all."
+    }
+  },
+  "selector": {
+    "threat_list": {
+      "options": {
+        "abuseipdb": "AbuseIPDB (own API key, top 10 000)",
+        "blocklist_de": "blocklist.de (all attacks, last 48 hours)",
+        "ipsum": "IPsum (aggregate of public blocklists)"
+      }
     }
   }
 }

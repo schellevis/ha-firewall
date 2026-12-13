@@ -24,6 +24,7 @@ from .const import (
     LOGIN_PATH_PREFIXES,
     LOGIN_PATHS_EXACT,
     MAX_ASN,
+    MAX_JAIL_DAYS,
     MAX_UNLOCK_MINUTES,
     MIN_ASN,
     MIN_UNLOCK_MINUTES,
@@ -36,6 +37,19 @@ _TELEGRAM_ID = re.compile(r"[1-9][0-9]*")
 type IPAddress = IPv4Address | IPv6Address
 type IPNetwork = IPv4Network | IPv6Network
 
+IPV6_SOURCE_PREFIX = 64  # one IPv6 "host" (limiter bucket, jail key)
+type Source = IPv4Address | IPv6Network
+
+
+def source_key(ip: IPAddress) -> Source:
+    """Bucket of a client: the IPv4 address, or the /64 of an IPv6 address."""
+    if isinstance(ip, IPv6Address):
+        # From the integer value: an IPv6 scope id (`%...`) is client-chosen
+        # text and, for an address with zero host bits, would otherwise stay
+        # in the network (a second identity for the same /64).
+        return IPv6Network((int(ip), IPV6_SOURCE_PREFIX), strict=False)
+    return ip
+
 
 class Rule(StrEnum):
     """Rule that blocked a request."""
@@ -43,6 +57,9 @@ class Rule(StrEnum):
     LOGIN = "login"
     COUNTRY = "country"
     METHOD = "method"
+    JAILED = "jailed"
+    TRIPWIRE = "tripwire"
+    THREAT_LIST = "threat_list"
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,10 +69,17 @@ class Decision:
     allowed: bool
     rule: Rule | None = None
     country: str | None = None
+    source: str | None = None  # list id for Rule.THREAT_LIST
 
 
 def parse_ip(remote: str | None) -> IPAddress | None:
-    """Parse a remote address; None if missing or invalid. Unwraps IPv4-mapped."""
+    """Parse a remote address; None if missing, invalid or unspecified.
+
+    Unwraps IPv4-mapped IPv6. The unspecified address (``0.0.0.0``, ``::``)
+    is not a client: snitun sends every IPv6 visitor as ``0.0.0.0`` on
+    protocols below 2, so treating it as one identified client would share
+    unlock grants and jail entries between strangers (spec §0).
+    """
     if not remote:
         return None
     try:
@@ -63,7 +87,9 @@ def parse_ip(remote: str | None) -> IPAddress | None:
     except ValueError:
         return None
     if isinstance(ip, IPv6Address) and ip.ipv4_mapped is not None:
-        return ip.ipv4_mapped
+        ip = ip.ipv4_mapped
+    if ip.is_unspecified:
+        return None
     return ip
 
 
@@ -143,6 +169,20 @@ def clamp_minutes(value: object) -> int:
     return max(MIN_UNLOCK_MINUTES, min(MAX_UNLOCK_MINUTES, minutes))
 
 
+def clamp_jail_days(value: object) -> int:
+    """Return whole jail days within 0..MAX_JAIL_DAYS (0 = permanent).
+
+    Raises ValueError for anything that is not a number (booleans included).
+    """
+    if isinstance(value, bool):
+        raise ValueError(f"invalid jail days {value!r}")
+    try:
+        days = int(value)  # type: ignore[call-overload]
+    except (TypeError, ValueError, OverflowError) as err:
+        raise ValueError(f"invalid jail days {value!r}") from err
+    return max(0, min(MAX_JAIL_DAYS, days))
+
+
 def parse_networks(values: Iterable[str]) -> list[IPNetwork]:
     """Parse networks; raises ValueError on the first invalid value."""
     return [ip_network(value, strict=False) for value in values]
@@ -217,6 +257,87 @@ def is_unlock_path(path: str) -> bool:
     """Return True if the path belongs to the unlock view."""
     return path.startswith(UNLOCK_PATH_PREFIX)
 
+# Prefixes under which Home Assistant itself serves content (API and add-on
+# ingress, the www folder, HACS, frontend assets): never a tripwire. Compared
+# case-sensitively, like HA's routes, so `/API/.env` still trips.
+_TRIPWIRE_EXCLUDED = ("/api/", "/local/", "/hacsfiles/", "/static/", "/frontend_")
+_TRIPWIRE_VCS = (".git", ".svn", ".hg", ".bzr")
+_TRIPWIRE_DOTFILES = frozenset(
+    {
+        ".aws",
+        ".azure",
+        ".ssh",
+        ".docker",
+        ".dockercfg",
+        ".kube",
+        ".npmrc",
+        ".pypirc",
+        ".netrc",
+        "_netrc",
+        ".ds_store",
+        ".my.cnf",
+        ".pgpass",
+        ".s3cfg",
+    }
+)
+_TRIPWIRE_PHP = re.compile(r"\.php[0-9]?(?:$|[.~_;-])")
+# Every value `tripwire_category` can return, plus the hook's fallback "other".
+# Stored jail entries with any other category are rejected on load, so only
+# these fixed strings ever reach Markdown (dry run, notifications).
+TRIPWIRE_CATEGORIES = frozenset(
+    {"env", "vcs", "secrets", "wordpress", "php", "actuator", "aspnet", "sql", "other"}
+)
+
+
+def tripwire_category(path: str) -> str | None:
+    """Category of a path Home Assistant never serves but scanners request.
+
+    None for every other path. Deliberately conservative (repeated hits jail
+    the client); see docs/superpowers/specs/2026-12-01-tripwire-ban-design.md
+    §3. The category, not the raw path, is what the jail stores.
+    """
+    if path.startswith(_TRIPWIRE_EXCLUDED):
+        return None
+    segments = [segment.lower() for segment in path.split("/") if segment]
+    if not segments:
+        return None
+    for index, segment in enumerate(segments):
+        if segment.startswith(".env"):
+            return "env"
+        if (
+            segment.startswith(_TRIPWIRE_VCS)
+            or segment == "_darcs"
+            or (
+                segment == "cvs"
+                and segments[index + 1 : index + 2] in (["root"], ["entries"])
+            )
+        ):
+            return "vcs"
+        if (
+            segment in _TRIPWIRE_DOTFILES
+            or segment.startswith(".htpasswd")
+            or (segment.startswith(".") and segment.endswith("_history"))
+        ):
+            return "secrets"
+        if segment.startswith("wp-"):
+            return "wordpress"
+    last = segments[-1]
+    if _TRIPWIRE_PHP.search(last):
+        return "php"
+    if segments[0] == "actuator":
+        return "actuator"
+    if last.endswith(".axd"):
+        return "aspnet"
+    if last.endswith((".sql", ".sql.gz")):
+        return "sql"
+    return None
+
+
+def is_tripwire_path(path: str) -> bool:
+    """Return True if the path is a tripwire (see `tripwire_category`)."""
+    return tripwire_category(path) is not None
+
+
 
 def is_callback_path(path: str) -> bool:
     """Return True if the path is a known machine-to-machine callback route.
@@ -251,8 +372,15 @@ def decide(
     method: str = "GET",
     method_filter: bool = False,
     callback_exemption: bool = False,
+    tripwire: bool = False,
+    is_jailed: Callable[[IPAddress], bool] | None = None,
+    threat_lists: bool = False,
+    lookup_lists: Callable[[IPAddress], str | None] | None = None,
 ) -> Decision:
-    """Decide whether a request is allowed (rows 2-8 of the decision order).
+    """Decide whether a request is allowed (rows 2-11 of the decision order).
+
+    Jail, tripwire and threat-list rows apply only to an identified global
+    client.
 
     An address the country filter would block is allowed when its AS number
     is on ``allowed_asns``. That lookup runs only in the would-block case.
@@ -266,6 +394,26 @@ def decide(
         return Decision(False, Rule.METHOD)
     if ip is not None and is_unlocked(ip):
         return Decision(True)
+    if tripwire and ip is not None and ip.is_global:
+        jailed = is_jailed is not None and is_jailed(ip)
+        if jailed or is_tripwire_path(path):
+            found = lookup_country(ip) if lookup_country is not None else None
+            return Decision(
+                False,
+                Rule.JAILED if jailed else Rule.TRIPWIRE,
+                found.upper() if found else None,
+            )
+    if (
+        threat_lists
+        and lookup_lists is not None
+        and ip is not None
+        and ip.is_global
+        and (source := lookup_lists(ip)) is not None
+    ):
+        found = lookup_country(ip) if lookup_country is not None else None
+        return Decision(
+            False, Rule.THREAT_LIST, found.upper() if found else None, source
+        )
     if login_lock and is_login_path(path):
         return Decision(False, Rule.LOGIN)
     if (
@@ -307,6 +455,10 @@ class Check:
     access: Decision
     asn: AsnInfo | None
     asn_allowed: bool | None
+    # Only an identified global client can be jailed; the dry run never
+    # consults the jail for anyone else (spec §1).
+    jailed: bool = False
+    listed: tuple[str, ...] = ()
 
 
 def check(
@@ -321,6 +473,11 @@ def check(
     forwarded_for: Sequence[str] = (),
     lookup_asn: Callable[[IPAddress], AsnInfo | None] | None = None,
     allowed_asns: frozenset[int] = frozenset(),
+    tripwire: bool = False,
+    is_jailed: Callable[[IPAddress], bool] | None = None,
+    threat_lists: bool = False,
+    lookup_lists: Callable[[IPAddress], str | None] | None = None,
+    listed_in: Callable[[IPAddress], tuple[str, ...]] | None = None,
 ) -> Check:
     """Evaluate a client with the real `decide` for a login and an ordinary path."""
     ip = resolve_client(remote, forwarded_for, trusted)
@@ -344,6 +501,10 @@ def check(
             allowed_asns=allowed_asns,
             method="GET",
             method_filter=False,
+            tripwire=tripwire,
+            is_jailed=is_jailed,
+            threat_lists=threat_lists,
+            lookup_lists=lookup_lists,
         )
 
     asn = lookup_asn(ip) if ip is not None and lookup_asn is not None else None
@@ -357,4 +518,15 @@ def check(
         access=run(_CHECK_ACCESS_PATH),
         asn=asn,
         asn_allowed=None if asn is None else asn.number in allowed_asns,
+        jailed=(
+            ip is not None
+            and ip.is_global
+            and is_jailed is not None
+            and is_jailed(ip)
+        ),
+        listed=(
+            listed_in(ip)
+            if ip is not None and ip.is_global and listed_in is not None
+            else ()
+        ),
     )

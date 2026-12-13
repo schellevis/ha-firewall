@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from datetime import datetime
 from html import escape
 import logging
 
 from aiohttp import hdrs, web, web_app
+from homeassistant.components import persistent_notification
 from homeassistant.components.http.const import is_supervisor_unix_socket_request
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
@@ -17,9 +19,24 @@ except ImportError:  # pragma: no cover - hass-nabucasa ships with Home Assistan
     _is_cloud_request = None
 
 from .blocklog import format_line
-from .const import ALLOW_HEADER, EVENT_BLOCKED, HOOK_INSTALLED_KEY
-from .rules import Rule, decide, parse_ip, resolve_client, sanitize
-from .runtime import active
+from .const import (
+    ALLOW_HEADER,
+    EVENT_BLOCKED,
+    EVENT_JAILED,
+    HOOK_INSTALLED_KEY,
+    NOTIFICATION_JAIL,
+)
+from .rules import (
+    IPAddress,
+    Rule,
+    decide,
+    parse_ip,
+    resolve_client,
+    sanitize,
+    source_key,
+    tripwire_category,
+)
+from .runtime import FirewallRuntime, active
 from .unlock import UNLOCK_MANAGER_KEY, forwarded_for
 
 _LOGGER = logging.getLogger(__name__)
@@ -43,6 +60,9 @@ MESSAGES = {
     Rule.LOGIN: "Login is only possible from your home network.",
     Rule.COUNTRY: "Access from your location is not allowed.",
     Rule.METHOD: "Method not allowed.",
+    Rule.JAILED: "Access denied.",
+    Rule.TRIPWIRE: "Access denied.",
+    Rule.THREAT_LIST: "Access denied.",
 }
 
 _HTML = (
@@ -92,6 +112,108 @@ def _never_unlocked(_ip: object) -> bool:
     return False
 
 
+def _cross_site(request: web.Request) -> bool:
+    """A browser fetch started by another site (a lure in a page or mail)."""
+    site = request.headers.get("Sec-Fetch-Site")
+    return site is not None and site not in ("none", "same-origin")
+
+
+def _jail_hit(
+    hass: HomeAssistant,
+    rt: FirewallRuntime,
+    request: web.Request,
+    client: IPAddress,
+    ip_str: str,
+    country: str | None,
+    now: datetime,
+) -> None:
+    """Count a tripwire hit; announce a new jail entry. Never raises.
+
+    Runs after the 403 is decided, so a failure here never allows a request.
+    The announcement carries the category, never the attacker's path.
+    """
+    try:
+        category = tripwire_category(request.path) or "other"
+        entry = rt.jail.hit(
+            client,
+            category=category,
+            country=country,
+            days=rt.settings.jail_days,
+            now=now,
+            cross_site=_cross_site(request),
+        )
+        if entry is None or not rt.stats.take_emit_budget(now):
+            return
+        until = entry.until.isoformat() if entry.until is not None else None
+        _LOGGER.warning(
+            "HA Firewall: jailed %s (%s) after repeated tripwire hits (%s) until %s",
+            ip_str,
+            country,
+            category,
+            until or "permanent",
+        )
+        hass.bus.async_fire(
+            EVENT_JAILED,
+            {"ip": ip_str, "country": country, "category": category, "until": until},
+        )
+        persistent_notification.async_create(
+            hass,
+            # Canonical jail key (no client-chosen IPv6 scope text, which is
+            # printable and would reach Markdown) and the fixed category only.
+            f"{source_key(client)} was jailed after repeated tripwire hits "
+            f"({category}).",
+            "HA Firewall: address jailed",
+            NOTIFICATION_JAIL,
+        )
+    except Exception:  # noqa: BLE001 - the 403 stands regardless
+        _LOGGER.exception("HA Firewall: recording a tripwire hit failed")
+
+
+def record_block(
+    hass: HomeAssistant,
+    rt: FirewallRuntime,
+    *,
+    rule: str,
+    via: str,
+    ip_str: str,
+    country: str | None,
+    method: str,
+    path: str | None,
+    source: str | None,
+    now: datetime,
+) -> None:
+    """Record one block: block log (unthrottled), daily stats, throttled event and log line.
+
+    `via` is `remote_ui` (Nabu Casa Remote UI) or `direct`.
+
+    Shared by the HTTP middleware and the front door. Every argument must already be
+    sanitized. Never raises into the caller's decision (the caller has decided already).
+    """
+    stats = rt.stats
+    if rt.log_blocked and (block_log := rt.block_log) is not None:
+        block_log.write(format_line(now, rule, via, ip_str, country, method, path))
+    if stats.record(ip_str, country, rule, path or "", now):
+        hass.bus.async_fire(
+            EVENT_BLOCKED,
+            {
+                "ip": ip_str,
+                "country": country,
+                "path": path,
+                "method": method,
+                "rule": rule,
+                "source": source,
+                "via": via,
+            },
+        )
+        _LOGGER.warning("Blocked %s request from %s (%s) to %s", rule, ip_str, country, path)
+        if suppressed := stats.take_suppressed():
+            _LOGGER.warning(
+                "HA Firewall: %d further blocked requests were not logged "
+                "individually (rate limit); see the blocked-today sensor",
+                suppressed,
+            )
+
+
 def _build_middleware(hass: HomeAssistant) -> Callable[..., Awaitable[web.StreamResponse]]:
     """Create the firewall middleware bound to hass."""
 
@@ -128,6 +250,10 @@ def _build_middleware(hass: HomeAssistant) -> Callable[..., Awaitable[web.Stream
             ),
             allowed_asns=s.allowed_asns,
             forwarded_for=xff,
+            tripwire=rt.tripwire,
+            is_jailed=rt.jail.contains,
+            threat_lists=rt.threat_lists,
+            lookup_lists=rt.threat.lookup_id if rt.threat is not None else None,
         )
         if decision.allowed:
             return await handler(request)
@@ -149,38 +275,21 @@ def _build_middleware(hass: HomeAssistant) -> Callable[..., Awaitable[web.Stream
         country = sanitize(decision.country, 8)
         now = dt_util.utcnow()
         via = "remote_ui" if is_remote_ui_request() else "direct"
-        stats = rt.stats
         method = sanitize(request.method, 16)
-        if rt.log_blocked and (block_log := rt.block_log) is not None:
-            # Every block, unthrottled: queued only, a thread does the I/O.
-            block_log.write(
-                format_line(now, rule.value, via, ip_str, country, method, path)
-            )
-        if stats.record(ip_str, country, rule.value, path or "", now):
-            hass.bus.async_fire(
-                EVENT_BLOCKED,
-                {
-                    "ip": ip_str,
-                    "country": country,
-                    "path": path,
-                    "method": method,
-                    "rule": rule.value,
-                    "via": via,
-                },
-            )
-            _LOGGER.warning(
-                "Blocked %s request from %s (%s) to %s",
-                rule.value,
-                ip_str,
-                country,
-                path,
-            )
-            if suppressed := stats.take_suppressed():
-                _LOGGER.warning(
-                    "HA Firewall: %d further blocked requests were not logged "
-                    "individually (rate limit); see the blocked-today sensor",
-                    suppressed,
-                )
+        record_block(
+            hass,
+            rt,
+            rule=rule.value,
+            via=via,
+            ip_str=ip_str,
+            country=country,
+            method=method,
+            path=path,
+            source=decision.source,
+            now=now,
+        )
+        if rule is Rule.TRIPWIRE and client is not None:
+            _jail_hit(hass, rt, request, client, ip_str, country, now)
         return _block_response(request, rule)
 
     return firewall_middleware

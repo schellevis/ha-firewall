@@ -27,6 +27,7 @@ from custom_components.ha_firewall.const import (
     BLOCK_EMIT_WINDOW,
     DOMAIN,
     EVENT_BLOCKED,
+    EVENT_JAILED,
     HOOK_INSTALLED_KEY,
 )
 from custom_components.ha_firewall import hook as hook_module
@@ -36,6 +37,7 @@ from custom_components.ha_firewall.runtime import (
     FirewallRuntime,
     FirewallSettings,
 )
+from custom_components.ha_firewall.threatlists import Parsed, ThreatIndex  # noqa: F401
 from custom_components.ha_firewall.unlock import UNLOCK_MANAGER_KEY
 
 FOREIGN = "203.0.113.5"
@@ -230,13 +232,16 @@ async def test_foreign_blocked_by_firewall(env, hass: HomeAssistant) -> None:
     assert await resp.json() == COUNTRY_MSG
     await hass.async_block_till_done()
     assert len(events) == 1
-    assert set(events[0].data) == {"ip", "country", "path", "method", "rule", "via"}
+    assert set(events[0].data) == {
+        "ip", "country", "path", "method", "rule", "source", "via"
+    }
     assert events[0].data == {
         "ip": FOREIGN,
         "country": "US",
         "path": "/api/hafw_test",
         "method": "GET",
         "rule": "country",
+        "source": None,
         "via": "direct",
     }
     assert FOREIGN not in await resp.text()
@@ -716,3 +721,185 @@ def test_is_remote_ui_request_without_nabucasa() -> None:
         assert hook_module.is_remote_ui_request() is False
     with patch.object(hook_module, "_is_cloud_request", _Marker(True)):
         assert hook_module.is_remote_ui_request() is True
+
+
+# --- tripwire and jail -------------------------------------------------------
+
+SCANNER = "34.77.83.204"
+DENIED = {"message": "Access denied."}
+
+
+@pytest.fixture
+async def jail_env(hass: HomeAssistant, hass_client_no_auth):
+    """Tripwire on; the scanner address is in an allowed country (NL)."""
+    await _setup_http(hass)
+    rt = _runtime(geoip=FakeGeoIP({SCANNER: "NL"}), tripwire=True)
+    hass.data[DOMAIN] = rt
+    _enable(hass)
+    assert install_hook(hass) is True
+    return rt, await hass_client_no_auth()
+
+
+async def test_first_tripwire_hit_blocks_but_does_not_jail(hass: HomeAssistant, jail_env) -> None:
+    rt, client = jail_env
+    resp = await client.get("/.env", headers=_xff(SCANNER))
+    assert resp.status == 403
+    assert "Access denied." in await resp.text()
+    assert rt.stats.last_rule == "tripwire"
+    assert (await client.get("/api/hafw_test", headers=_xff(SCANNER))).status == 200
+
+
+async def test_second_hit_jails_and_announces(hass: HomeAssistant, jail_env) -> None:
+    rt, client = jail_env
+    events = async_capture_events(hass, EVENT_JAILED)
+    with patch(
+        "custom_components.ha_firewall.hook.persistent_notification.async_create"
+    ) as notify:
+        await client.get("/.env", headers=_xff(SCANNER))
+        await client.get("/.git/HEAD", headers=_xff(SCANNER))
+        await hass.async_block_till_done()
+    assert len(events) == 1
+    data = events[0].data
+    assert data["ip"] == SCANNER and data["country"] == "NL"
+    assert data["category"] == "vcs" and data["until"] is not None
+    notify.assert_called_once()
+    assert notify.call_args.args[1] == (
+        f"{SCANNER} was jailed after repeated tripwire hits (vcs)."
+    )
+
+    resp = await client.get("/api/hafw_test", headers=_xff(SCANNER))
+    assert resp.status == 403
+    assert await resp.json() == DENIED
+    assert rt.stats.last_rule == "jailed"
+    # The unlock path stays reachable (no unlock view here: aiohttp's 404).
+    assert (
+        await client.get("/api/ha_firewall/unlock/abc", headers=_xff(SCANNER))
+    ).status != 403
+
+
+async def test_scoped_ipv6_notification_has_no_scope_text(hass: HomeAssistant, jail_env) -> None:
+    """An IPv6 scope id is client-chosen free text: never in the Markdown notification."""
+    _rt, client = jail_env
+    scoped = "2a01:4f8:1:2::1%[x](y)"
+    with patch(
+        "custom_components.ha_firewall.hook.persistent_notification.async_create"
+    ) as notify:
+        for _ in range(2):
+            assert (await client.get("/.env", headers=_xff(scoped))).status == 403
+    notify.assert_called_once()
+    assert notify.call_args.args[1] == (
+        "2a01:4f8:1:2::/64 was jailed after repeated tripwire hits (env)."
+    )
+
+
+async def test_jail_days_from_settings(hass: HomeAssistant, jail_env) -> None:
+    rt, client = jail_env
+    rt.settings = FirewallSettings(frozenset({"NL"}), (), 60, jail_days=0)
+    await client.get("/.env", headers=_xff(SCANNER))
+    await client.get("/.env", headers=_xff(SCANNER))
+    entry = rt.jail.get(ip_address(SCANNER))
+    assert entry is not None and entry.until is None
+
+
+async def test_cross_site_hits_block_but_never_jail(hass: HomeAssistant, jail_env) -> None:
+    rt, client = jail_env
+    for _ in range(3):
+        resp = await client.get(
+            "/.env", headers={**_xff(SCANNER), "Sec-Fetch-Site": "cross-site"}
+        )
+        assert resp.status == 403
+    assert rt.jail.contains(ip_address(SCANNER)) is False
+    for site in ("none", "same-origin"):
+        await client.get("/.env", headers={**_xff(SCANNER), "Sec-Fetch-Site": site})
+    assert rt.jail.contains(ip_address(SCANNER)) is True
+
+
+async def test_tripwire_off_lets_the_path_through(hass: HomeAssistant, jail_env) -> None:
+    rt, client = jail_env
+    rt.tripwire = False
+    assert (await client.get("/.env", headers=_xff(SCANNER))).status != 403
+    rt.jail.hit(ip_address(SCANNER), category="env", country=None, days=30, now=dt_util.utcnow())
+    rt.jail.hit(ip_address(SCANNER), category="env", country=None, days=30, now=dt_util.utcnow())
+    assert (await client.get("/api/hafw_test", headers=_xff(SCANNER))).status == 200
+
+
+async def test_failing_hit_never_allows(hass: HomeAssistant, jail_env, caplog) -> None:
+    rt, client = jail_env
+    with patch.object(rt.jail, "hit", side_effect=RuntimeError("boom")):
+        resp = await client.get("/.env", headers=_xff(SCANNER))
+    assert resp.status == 403
+    assert "recording a tripwire hit failed" in caplog.text
+
+
+async def test_jail_announcement_respects_the_budget(hass: HomeAssistant, jail_env) -> None:
+    rt, client = jail_env
+    events = async_capture_events(hass, EVENT_JAILED)
+    now = dt_util.utcnow()
+    rt.stats.emit_window_start = now
+    rt.stats.emit_count = BLOCK_EMIT_LIMIT
+    await client.get("/.env", headers=_xff(SCANNER))
+    await client.get("/.env", headers=_xff(SCANNER))
+    await hass.async_block_till_done()
+    assert rt.jail.contains(ip_address(SCANNER)) is True
+    assert events == []
+
+
+# --- threat lists --------------------------------------------------------------
+
+LISTED = "45.155.205.233"
+
+
+class FakeLists:
+    """Duck-typed ThreatLists for the middleware."""
+
+    def __init__(self, listed: dict[str, str]) -> None:
+        self.listed = listed
+
+    def lookup_id(self, ip):
+        return self.listed.get(str(ip))
+
+    def listed_ids(self, ip):
+        found = self.listed.get(str(ip))
+        return (found,) if found else ()
+
+
+@pytest.fixture
+async def list_env(hass: HomeAssistant, hass_client_no_auth):
+    await _setup_http(hass)
+    rt = _runtime(geoip=FakeGeoIP({LISTED: "NL"}), threat=FakeLists({LISTED: "ipsum"}))
+    hass.data[DOMAIN] = rt
+    _enable(hass)
+    assert install_hook(hass) is True
+    return rt, await hass_client_no_auth()
+
+
+async def test_listed_client_gets_generic_403_with_source_event(hass, list_env) -> None:
+    rt, client = list_env
+    events = async_capture_events(hass, EVENT_BLOCKED)
+    resp = await client.get("/api/hafw_test", headers=_xff(LISTED))
+    assert resp.status == 403
+    assert await resp.json() == {"message": "Access denied."}
+    await hass.async_block_till_done()
+    assert events[0].data["rule"] == "threat_list"
+    assert events[0].data["source"] == "ipsum"
+    assert rt.stats.last_rule == "threat_list"
+
+
+async def test_threat_list_switch_off_allows(hass, list_env) -> None:
+    rt, client = list_env
+    rt.threat_lists = False
+    assert (await client.get("/api/hafw_test", headers=_xff(LISTED))).status == 200
+
+
+async def test_no_manager_means_no_list_row(hass, list_env) -> None:
+    rt, client = list_env
+    rt.threat = None
+    assert (await client.get("/api/hafw_test", headers=_xff(LISTED))).status == 200
+
+
+async def test_other_blocks_carry_source_none(hass, list_env) -> None:
+    _rt, client = list_env
+    events = async_capture_events(hass, EVENT_BLOCKED)
+    await client.get("/api/hafw_test", headers=_xff(FOREIGN))
+    await hass.async_block_till_done()
+    assert events[0].data["source"] is None

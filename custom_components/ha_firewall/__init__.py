@@ -17,15 +17,17 @@ from homeassistant.config_entries import (
 )
 from homeassistant.const import EVENT_HOMEASSISTANT_CLOSE, Platform
 from homeassistant.core import Event, HomeAssistant, callback
-from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers import config_validation as cv, issue_registry as ir
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.event import async_track_time_change, async_track_time_interval
+from homeassistant.helpers.typing import ConfigType
 from homeassistant.util import dt as dt_util
 
 from . import compat
 from .const import (
     BLOCK_LOG_FILE,
+    CONF_ABUSEIPDB_KEY,
     CONF_ALLOWED_ASNS,
     CONF_ENROLLED_COUNTER,
     CONF_LOG_BLOCKED,
@@ -35,17 +37,25 @@ from .const import (
     DOMAIN,
     GEOIP_DIR,
     HOSTING_ASNS,
+    ISSUE_ABUSEIPDB_KEY,
     ISSUE_ASN,
     ISSUE_COMPAT,
+    ISSUE_FRONT_DOOR_UNAVAILABLE,
     ISSUE_GEOIP,
     ISSUE_HOOK,
     ISSUE_HOSTING_ASN,
+    ISSUE_THREAT_LIST_STALE,
+    ISSUE_THREAT_LIST_UNAVAILABLE,
     ISSUE_THRESHOLD,
+    SIGNAL_CLOUD_REMOTE_UPDATE,
 )
 from .blocklog import BlockLog
+from .frontdoor import FrontDoor, async_reconcile
 from .geoip import ASN, COUNTRY, GeoIPDatabase
 from .hook import hook_order_ok, install_hook
+from .jail import Jail, jail_store
 from .rules import format_asn
+from .services import async_register_services
 from .runtime import (
     BlockStats,
     FirewallRuntime,
@@ -54,6 +64,7 @@ from .runtime import (
     build_safe_settings,
     build_settings,
 )
+from .threatlists import REFRESH_TICK, ThreatLists, remove_dir, threat_store
 from .unlock import (
     RECORD_FILE,
     TOTP_STEP,
@@ -81,6 +92,10 @@ _LIFETIME_ISSUES = (
     ISSUE_THRESHOLD,
     ISSUE_ASN,
     ISSUE_HOSTING_ASN,
+    ISSUE_THREAT_LIST_UNAVAILABLE,
+    ISSUE_THREAT_LIST_STALE,
+    ISSUE_ABUSEIPDB_KEY,
+    ISSUE_FRONT_DOOR_UNAVAILABLE,
 )
 # A disable in these states still has an unload of this lifetime ahead of it
 # (or in progress). The listener ends the lifetime only once that cannot happen.
@@ -91,6 +106,14 @@ _UNLOAD_FOLLOWS = (
 )
 
 type FirewallConfigEntry = ConfigEntry[FirewallRuntime]
+
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+
+
+async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    """Register the integration's services."""
+    async_register_services(hass)
+    return True
 
 
 def device_info(entry: ConfigEntry) -> DeviceInfo:
@@ -145,6 +168,38 @@ def _update_asn_issues(hass: HomeAssistant, rt: FirewallRuntime) -> None:
         if hosting
         else None,
     )
+
+
+@callback
+def _update_list_issues(hass: HomeAssistant, rt: FirewallRuntime) -> None:
+    """Re-evaluate the threat-list Repairs issues (no key in any placeholder)."""
+    lists = rt.threat
+    if lists is None:
+        return
+    unavailable = lists.unavailable_ids()
+    stale = lists.stale_ids()
+    _set_issue(hass, ISSUE_THREAT_LIST_UNAVAILABLE, bool(unavailable), ir.IssueSeverity.WARNING,
+               {"lists": ", ".join(unavailable)} if unavailable else None)
+    _set_issue(hass, ISSUE_THREAT_LIST_STALE, bool(stale), ir.IssueSeverity.WARNING,
+               {"lists": ", ".join(stale)} if stale else None)
+    _set_issue(hass, ISSUE_ABUSEIPDB_KEY,
+               lists.key_invalid and "abuseipdb" in lists.selection, ir.IssueSeverity.WARNING)
+
+
+async def _async_sync_lists(hass: HomeAssistant, refresh: bool = True) -> None:
+    """Apply the stored options to the list manager, then refresh what is due."""
+    found = active(hass)
+    if found is None:
+        return
+    rt, entry = found
+    if rt.threat is None:
+        return
+    s = rt.settings
+    await rt.threat.async_configure(
+        s.threat_lists, str(entry.options.get(CONF_ABUSEIPDB_KEY) or ""), s.ipsum_min_score
+    )
+    if refresh and active(hass) is not None:
+        await rt.threat.async_refresh()
 
 
 def _asn_still_wanted(hass: HomeAssistant) -> bool:
@@ -202,11 +257,14 @@ def _apply_asn(hass: HomeAssistant, rt: FirewallRuntime) -> None:
 def end_lifetime(hass: HomeAssistant, rt: FirewallRuntime) -> None:
     """Idempotent end of one entry lifetime. The state object stays put.
 
-    Resets trust, flags and the blocked-today count, stops the block log,
-    closes both readers, deletes this integration's Repairs issues and retires
-    the unlock manager (revoking every grant). Every step is safe to repeat.
+    Resets trust, flags and the blocked-today count, detaches the front door,
+    stops the block log, closes both readers, deletes this integration's Repairs
+    issues and retires the unlock manager (revoking every grant). Every step is
+    safe to repeat.
     """
     rt.reset_flags()
+    if rt.door is not None:
+        rt.door.detach()
     rt.settings = build_safe_settings({})
     rt.options_seen = None
     rt.stats = BlockStats()
@@ -238,6 +296,11 @@ async def _async_get_manager(hass: HomeAssistant, entry: ConfigEntry) -> UnlockM
         live: FirewallRuntime | None = hass.data.get(DOMAIN)
         return live.settings.unlock_minutes if live is not None else DEFAULT_UNLOCK_MINUTES
 
+    def release(ip: Any) -> None:
+        live: FirewallRuntime | None = hass.data.get(DOMAIN)
+        if live is not None:
+            live.jail.release(ip)
+
     def country(ip: Any) -> str | None:
         live: FirewallRuntime | None = hass.data.get(DOMAIN)
         if live is None or not live.geoip.loaded:
@@ -255,6 +318,7 @@ async def _async_get_manager(hass: HomeAssistant, entry: ConfigEntry) -> UnlockM
         enrolled_counter=enrolled,
         minutes_getter=minutes,
         country_getter=country,
+        on_unlock=release,
     )
     await manager.async_load()
     hass.data[UNLOCK_MANAGER_KEY] = manager
@@ -281,6 +345,9 @@ def _create_state(hass: HomeAssistant, entry: ConfigEntry) -> FirewallRuntime:
         geoip=GeoIPDatabase(hass, directory, COUNTRY),
         asn_db=GeoIPDatabase(hass, directory, ASN),
         block_log=BlockLog(directory / BLOCK_LOG_FILE),
+        jail=Jail(jail_store(hass)),
+        threat=ThreatLists(hass, directory / "threatlists", threat_store(hass)),
+        door=FrontDoor(hass),
     )
     hass.data[DOMAIN] = rt
 
@@ -308,6 +375,27 @@ def _create_state(hass: HomeAssistant, entry: ConfigEntry) -> FirewallRuntime:
             )
             return
         _apply_asn(hass, state)
+        if state.threat is not None:
+            state.threat.set_selection(
+                state.settings.threat_lists,
+                str(changed.options.get(CONF_ABUSEIPDB_KEY) or ""),
+                state.settings.ipsum_min_score,
+            )
+        if (found := active(hass)) is not None:
+            found[1].async_create_background_task(
+                hass, _async_sync_lists(hass), "ha_firewall threat lists sync"
+            )
+        async_reconcile(hass)
+
+    @callback
+    def _cloud_remote_update(_data: Any) -> None:
+        async_reconcile(hass)
+
+    @callback
+    def _lists_changed() -> None:
+        if active(hass) is None:
+            return
+        _update_list_issues(hass, hass.data[DOMAIN])
 
     @callback
     def _asn_changed() -> None:
@@ -322,7 +410,10 @@ def _create_state(hass: HomeAssistant, entry: ConfigEntry) -> FirewallRuntime:
             await hass.async_add_executor_job(thread.join, BLOCK_LOG_FLUSH_TIMEOUT)
 
     async_dispatcher_connect(hass, SIGNAL_CONFIG_ENTRY_CHANGED, _entry_changed)
+    async_dispatcher_connect(hass, SIGNAL_CLOUD_REMOTE_UPDATE, _cloud_remote_update)
     rt.asn_db.async_add_listener(_asn_changed)
+    if rt.threat is not None:
+        rt.threat.async_add_listener(_lists_changed)
     hass.bus.async_listen_once(EVENT_HOMEASSISTANT_CLOSE, _flush_block_log)
     return rt
 
@@ -360,6 +451,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: FirewallConfigEntry) -> 
 
     if not rt.geoip.loaded:
         await rt.geoip.async_load()
+    if not rt.jail.loaded:
+        # The hook already enforces; hits meanwhile are merged on load.
+        await rt.jail.async_load()
+    if rt.threat is not None:
+        await rt.threat.async_load()
+    entry.async_create_background_task(
+        hass, _async_sync_lists(hass), "ha_firewall threat lists sync"
+    )
     entry.async_create_background_task(
         hass, rt.geoip.async_update(), "ha_firewall geoip update"
     )
@@ -377,6 +476,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: FirewallConfigEntry) -> 
         )
     rt.sync_block_log()
     entry.runtime_data = rt
+    async_reconcile(hass)
 
     if not hass.data.get(VIEW_REGISTERED_KEY):
         hass.http.register_view(UnlockView)
@@ -411,8 +511,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: FirewallConfigEntry) -> 
     async def _daily_update(_now: Any) -> None:
         if active(hass) is None:
             return
+        rt.jail.purge(dt_util.utcnow())
         await rt.geoip.async_update()
         await _async_sync_asn(hass)
+
+    async def _refresh_lists(_now: Any) -> None:
+        if active(hass) is None or rt.threat is None:
+            return
+        await rt.threat.async_refresh()
 
     @callback
     def _midnight(now: Any) -> None:
@@ -423,6 +529,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: FirewallConfigEntry) -> 
     entry.async_on_unload(
         async_track_time_interval(hass, _daily_update, GEOIP_UPDATE_INTERVAL)
     )
+    entry.async_on_unload(async_track_time_interval(hass, _refresh_lists, REFRESH_TICK))
     entry.async_on_unload(
         async_track_time_change(hass, _midnight, hour=0, minute=0, second=0)
     )
@@ -452,6 +559,17 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
         end_lifetime(hass, rt)
         if (pending := rt.retiring) is not None and not pending.done():
             await pending
+    if rt is not None:
+        await rt.jail.async_remove()
+    else:
+        await jail_store(hass).async_remove()
+    if rt is not None and rt.threat is not None:
+        await rt.threat.async_remove()
+    else:
+        await threat_store(hass).async_remove()
+        await hass.async_add_executor_job(
+            remove_dir, Path(hass.config.path(GEOIP_DIR, "threatlists"))
+        )
     await hass.async_add_executor_job(
         _delete_record, hass.config.path(".storage", RECORD_FILE)
     )

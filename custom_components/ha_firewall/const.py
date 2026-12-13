@@ -39,6 +39,13 @@ ALLOWED_METHODS = frozenset(
     {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
 )
 ALLOW_HEADER = "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS"
+EVENT_JAILED = "ha_firewall_jailed"
+SERVICE_JAIL_RELEASE = "jail_release"
+SERVICE_JAIL_LIST = "jail_list"
+NOTIFICATION_JAIL = "ha_firewall_jail"
+CONF_JAIL_DAYS = "jail_days"
+DEFAULT_JAIL_DAYS = 30
+MAX_JAIL_DAYS = 3650  # 0 = permanent
 EVENT_BLOCKED = "ha_firewall_blocked"
 EVENT_UNLOCKED = "ha_firewall_unlocked"
 ISSUE_THRESHOLD = "login_attempts_threshold_disabled"
@@ -96,3 +103,21 @@ HOSTING_ASNS: dict[int, str] = {
     213230: "Hetzner",
     396982: "Google Cloud",
 }
+
+# Threat-intel lists (phase 2)
+CONF_THREAT_LISTS = "threat_lists"
+CONF_ABUSEIPDB_KEY = "abuseipdb_key"
+CONF_IPSUM_MIN_SCORE = "ipsum_min_score"
+DEFAULT_IPSUM_MIN_SCORE = 2
+MIN_IPSUM_SCORE = 1
+MAX_IPSUM_SCORE = 8
+ISSUE_THREAT_LIST_UNAVAILABLE = "threat_list_unavailable"
+ISSUE_THREAT_LIST_STALE = "threat_list_stale"
+ISSUE_ABUSEIPDB_KEY = "abuseipdb_key_invalid"
+
+# Front door (phase 3): path-independent rules on the Nabu Casa connector.
+CONF_FRONT_DOOR_COUNTRY = "front_door_country"
+DEFAULT_FRONT_DOOR_COUNTRY = False
+ISSUE_FRONT_DOOR_UNAVAILABLE = "front_door_unavailable"
+# HA cloud's DISPATCHER_REMOTE_UPDATE, pinned by the contract test.
+SIGNAL_CLOUD_REMOTE_UPDATE = "cloud_remote_update"

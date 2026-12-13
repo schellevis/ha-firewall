@@ -1,6 +1,7 @@
 """Tests for the pure decision rules."""
 
-from ipaddress import ip_address
+from ipaddress import IPv6Network, ip_address, ip_network
+from pathlib import Path
 
 import pytest
 
@@ -9,10 +10,12 @@ from custom_components.ha_firewall.rules import (
     Decision,
     Rule,
     check,
+    clamp_jail_days,
     decide,
     format_asn,
     is_callback_path,
     is_login_path,
+    is_tripwire_path,
     is_unlock_path,
     parse_asn,
     parse_asns,
@@ -20,6 +23,8 @@ from custom_components.ha_firewall.rules import (
     parse_networks,
     resolve_client,
     sanitize,
+    source_key,
+    tripwire_category,
 )
 
 
@@ -698,3 +703,404 @@ def test_decide_callback_exemption_keeps_method_filter() -> None:
 def test_decide_callback_exemption_keeps_login_lock() -> None:
     d, _ = run(PUBLIC_US, "/auth/login_flow", countries=C, callback_exemption=True)
     assert d == Decision(False, Rule.LOGIN)
+
+
+# --- unspecified addresses (spec §0) -----------------------------------------
+
+
+@pytest.mark.parametrize("remote", ["0.0.0.0", "::", "::ffff:0.0.0.0"])
+def test_parse_ip_unspecified_is_unidentified(remote: str) -> None:
+    assert parse_ip(remote) is None
+
+
+def test_unspecified_peer_is_never_unlocked() -> None:
+    """A 0.0.0.0 peer is one shared 'client': it must never use a grant."""
+
+    def unlocked(_ip: object) -> bool:
+        raise AssertionError("must not be consulted for an unidentified client")
+
+    decision = decide(
+        remote="0.0.0.0",
+        path="/api/",
+        trusted=(),
+        is_unlocked=unlocked,
+        login_lock=True,
+        country_filter=True,
+        lookup_country=lambda _ip: "NL",
+        allowed_countries=frozenset({"NL"}),
+    )
+    assert decision == Decision(False, Rule.COUNTRY, None)
+
+
+# --- tripwire paths ----------------------------------------------------------
+
+_FIXTURES = Path(__file__).parent / "fixtures"
+
+
+def _fixture_paths(name: str) -> list[str]:
+    lines = (_FIXTURES / name).read_text(encoding="utf-8").splitlines()
+    return [line.strip() for line in lines if line.strip() and not line.startswith("#")]
+
+
+def test_new_rule_names() -> None:
+    assert Rule.JAILED == "jailed"
+    assert Rule.TRIPWIRE == "tripwire"
+
+
+def test_tripwire_real_scan() -> None:
+    """Exactly the listed paths of the 2026-12-01 scan do not trip."""
+    paths = _fixture_paths("scan_paths_2026-12-01.txt")
+    misses = set(_fixture_paths("scan_paths_2026-12-01.misses.txt"))
+    assert len(paths) == 570 and len(misses) == 231
+    assert misses <= set(paths)
+    assert {p for p in paths if not is_tripwire_path(p)} == misses
+    assert paths[:2] == ["/", "/.git/HEAD"] and is_tripwire_path(paths[1])
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "",
+        "/",
+        "/config",
+        "/config/backup",
+        "/config/integrations/integration/ha_firewall",
+        "/lovelace/0",
+        "/history",
+        "/logbook",
+        "/energy",
+        "/todo",
+        "/profile/general",
+        "/developer-tools/state",
+        "/media-browser",
+        "/hassio/dashboard",
+        "/manifest.json",
+        "/service_worker.js",
+        "/sw-modern.js",
+        "/robots.txt",
+        "/.well-known/change-password",
+        "/auth/authorize",
+        "/auth/login_flow",
+        "/auth/token",
+        "/api/",
+        "/api/.env",
+        "/api/hassio_ingress/abc/.git/HEAD",
+        "/api/hassio_ingress/abc/index.php",
+        "/api/ha_firewall/unlock/abc",
+        "/local/foo.php",
+        "/local/.env",
+        "/hacsfiles/card/.env",
+        "/static/icons/x.png",
+        "/frontend_latest/app.js",
+        "/frontend_es5/app.js",
+        "/x.phtml",
+        "/x.phpx",
+        "/foo/actuator/env",
+        "/cvs",
+        "/backup.zip",
+    ],
+)
+def test_tripwire_not_real_ha_paths(path: str) -> None:
+    assert is_tripwire_path(path) is False
+    assert tripwire_category(path) is None
+
+
+@pytest.mark.parametrize(
+    ("path", "category"),
+    [
+        ("/.env", "env"),
+        ("/.ENV", "env"),
+        ("/API/.env", "env"),  # excluded prefixes are case-sensitive, like HA routes
+        ("/.env/", "env"),
+        ("/.env;", "env"),
+        ("/Api/.git/HEAD", "vcs"),
+        ("/a/b/.git/config", "vcs"),
+        ("/_darcs/prefs/binaries", "vcs"),
+        ("/CVS/Entries", "vcs"),
+        ("/.bash_history", "secrets"),
+        ("/.DS_Store", "secrets"),
+        ("/.htpasswd.bak", "secrets"),
+        ("/.aws/credentials", "secrets"),
+        ("/wp-login", "wordpress"),
+        ("/blog/wp-admin/", "wordpress"),
+        ("/x.PHP", "php"),
+        ("/x.php5", "php"),
+        ("/x.php.bak", "php"),
+        ("/x.php~", "php"),
+        ("/x.php_", "php"),
+        ("/x.php-old", "php"),
+        ("/x.php;.jpg", "php"),
+        ("/actuator", "actuator"),
+        ("/actuator/heapdump", "actuator"),
+        ("/elmah.AXD", "aspnet"),
+        ("/dump.SQL", "sql"),
+        ("/db.sql.gz", "sql"),
+    ],
+)
+def test_tripwire_matches_with_category(path: str, category: str) -> None:
+    assert is_tripwire_path(path) is True
+    assert tripwire_category(path) == category
+
+
+def test_source_key() -> None:
+    assert source_key(ip_address("34.77.83.204")) == ip_address("34.77.83.204")
+    assert source_key(ip_address("2a01:4f8:1:2::1")) == IPv6Network("2a01:4f8:1:2::/64")
+
+
+@pytest.mark.parametrize(
+    "raw", ["2a01:4f8:1:2::%x", "2a01:4f8:1:2::%[x](y)", "2a01:4f8:1:2::5%eth0"]
+)
+def test_source_key_drops_ipv6_scope(raw: str) -> None:
+    """A scope id is client text: aligned and unaligned scoped addresses share one key."""
+    key = source_key(ip_address(raw))
+    assert key == IPv6Network("2a01:4f8:1:2::/64")
+    assert str(key) == "2a01:4f8:1:2::/64"
+
+
+# --- jail and tripwire rows ---------------------------------------------------
+
+SCANNER = "34.77.83.204"
+
+
+def _decide(**overrides) -> Decision:
+    args = {
+        "remote": SCANNER,
+        "path": "/",
+        "trusted": (),
+        "is_unlocked": lambda _ip: False,
+        "login_lock": True,
+        "country_filter": True,
+        "lookup_country": lambda _ip: "nl",
+        "allowed_countries": frozenset({"NL"}),
+        "tripwire": True,
+        "is_jailed": lambda _ip: False,
+    }
+    args.update(overrides)
+    return decide(**args)
+
+
+def _never(_ip: object) -> bool:
+    raise AssertionError("must not be consulted")
+
+
+def test_tripwire_path_is_blocked() -> None:
+    assert _decide(path="/.env") == Decision(False, Rule.TRIPWIRE, "NL")
+
+
+def test_jailed_client_is_blocked_everywhere() -> None:
+    for path in ("/", "/api/states", "/auth/login_flow"):
+        assert _decide(path=path, is_jailed=lambda _ip: True) == Decision(
+            False, Rule.JAILED, "NL"
+        )
+
+
+def test_jailed_takes_precedence_over_tripwire() -> None:
+    assert _decide(path="/.env", is_jailed=lambda _ip: True).rule is Rule.JAILED
+
+
+def test_rows_off_with_the_switch() -> None:
+    assert _decide(path="/.env", tripwire=False, is_jailed=_never) == Decision(
+        True, None, "NL"
+    )
+
+
+def test_unlocked_client_is_never_jailed_or_tripped() -> None:
+    assert _decide(
+        path="/.env", is_unlocked=lambda _ip: True, is_jailed=_never
+    ) == Decision(True)
+
+
+def test_unlock_path_and_method_filter_precede_the_jail() -> None:
+    assert _decide(
+        path="/api/ha_firewall/unlock/abc", is_jailed=lambda _ip: True
+    ) == Decision(True)
+    assert _decide(
+        path="/.env", method="TRACE", method_filter=True, is_jailed=lambda _ip: True
+    ) == Decision(False, Rule.METHOD)
+
+
+@pytest.mark.parametrize("remote", ["192.168.1.5", "127.0.0.1", "100.64.1.1", "203.0.113.5"])
+def test_local_and_non_global_clients_never_reach_the_rows(remote: str) -> None:
+    decision = _decide(remote=remote, path="/.env", is_jailed=_never)
+    assert decision.rule not in (Rule.JAILED, Rule.TRIPWIRE)
+
+
+def test_trusted_client_never_reaches_the_rows() -> None:
+    decision = _decide(
+        path="/.env",
+        trusted=(ip_network("34.77.83.0/24"),),
+        is_jailed=_never,
+    )
+    assert decision == Decision(True)
+
+
+def test_unidentified_client_never_reaches_the_rows() -> None:
+    """A mixed forwarded chain is unidentified: country row (unknown) decides."""
+    decision = _decide(
+        remote="127.0.0.1",
+        forwarded_for=[SCANNER, "127.0.0.1"],
+        path="/.env",
+        is_jailed=_never,
+    )
+    assert decision == Decision(False, Rule.COUNTRY, None)
+
+
+def test_rows_without_country_lookup() -> None:
+    assert _decide(path="/.env", lookup_country=None) == Decision(
+        False, Rule.TRIPWIRE, None
+    )
+
+
+def test_check_reports_jailed() -> None:
+    result = check(
+        remote=SCANNER,
+        trusted=(),
+        is_unlocked=lambda _ip: False,
+        login_lock=True,
+        country_filter=True,
+        lookup_country=lambda _ip: "NL",
+        allowed_countries=frozenset({"NL"}),
+        tripwire=True,
+        is_jailed=lambda _ip: True,
+    )
+    assert result.jailed is True
+    assert result.access == Decision(False, Rule.JAILED, "NL")
+    assert result.login == Decision(False, Rule.JAILED, "NL")
+
+
+def test_check_never_looks_up_non_global_clients() -> None:
+    result = check(
+        remote="100.64.1.2",
+        trusted=(),
+        is_unlocked=lambda _ip: False,
+        login_lock=True,
+        country_filter=True,
+        lookup_country=lambda _ip: None,
+        allowed_countries=frozenset({"NL"}),
+        tripwire=True,
+        is_jailed=_never,
+    )
+    assert result.jailed is False
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(30, 30), (0, 0), (-5, 0), (99999, 3650), (7.0, 7), ("12", 12)],
+)
+def test_clamp_jail_days(value: object, expected: int) -> None:
+    assert clamp_jail_days(value) == expected
+
+
+@pytest.mark.parametrize("value", [None, "x", True, float("inf")])
+def test_clamp_jail_days_invalid(value: object) -> None:
+    with pytest.raises(ValueError):
+        clamp_jail_days(value)
+
+
+# --- threat-list row (phase 2) -------------------------------------------------
+
+
+def test_threat_list_rule_name() -> None:
+    assert Rule.THREAT_LIST == "threat_list"
+    assert Decision(False, Rule.THREAT_LIST, "NL", "ipsum").source == "ipsum"
+    assert Decision(True).source is None
+
+
+def test_listed_client_is_blocked_with_source() -> None:
+    decision = _decide(
+        path="/api/states", threat_lists=True, lookup_lists=lambda _ip: "blocklist_de"
+    )
+    assert decision == Decision(False, Rule.THREAT_LIST, "NL", "blocklist_de")
+
+
+def test_threat_list_switch_off_or_no_lookup() -> None:
+    assert _decide(threat_lists=False, lookup_lists=lambda _ip: "ipsum") == Decision(
+        True, None, "NL"
+    )
+    assert _decide(threat_lists=True, lookup_lists=None) == Decision(True, None, "NL")
+    assert _decide(threat_lists=True, lookup_lists=lambda _ip: None) == Decision(
+        True, None, "NL"
+    )
+
+
+def test_jail_and_tripwire_precede_lists() -> None:
+    assert _decide(
+        path="/.env", threat_lists=True, lookup_lists=lambda _ip: "ipsum"
+    ).rule is Rule.TRIPWIRE
+    assert _decide(
+        is_jailed=lambda _ip: True, threat_lists=True, lookup_lists=lambda _ip: "ipsum"
+    ).rule is Rule.JAILED
+
+
+def test_lists_precede_login_lock_and_country() -> None:
+    decision = _decide(
+        path="/auth/login_flow", threat_lists=True, lookup_lists=lambda _ip: "ipsum"
+    )
+    assert decision.rule is Rule.THREAT_LIST
+
+
+def test_unlocked_trusted_and_unlock_path_bypass_lists() -> None:
+    assert _decide(
+        is_unlocked=lambda _ip: True, threat_lists=True, lookup_lists=_never
+    ) == Decision(True)
+    assert _decide(
+        trusted=(ip_network("34.77.83.0/24"),), threat_lists=True, lookup_lists=_never
+    ) == Decision(True)
+    assert _decide(
+        path="/api/ha_firewall/unlock/abc", threat_lists=True, lookup_lists=_never
+    ) == Decision(True)
+
+
+@pytest.mark.parametrize("remote", ["192.168.1.5", "100.64.1.1", "203.0.113.5", "0.0.0.0"])
+def test_non_global_clients_never_reach_lists(remote: str) -> None:
+    decision = _decide(remote=remote, threat_lists=True, lookup_lists=_never)
+    assert decision.rule is not Rule.THREAT_LIST
+
+
+def test_unidentified_client_never_reaches_lists() -> None:
+    decision = _decide(
+        remote="127.0.0.1",
+        forwarded_for=[SCANNER, "127.0.0.1"],
+        threat_lists=True,
+        lookup_lists=_never,
+    )
+    assert decision == Decision(False, Rule.COUNTRY, None)
+
+
+def test_list_row_without_country_lookup() -> None:
+    assert _decide(
+        lookup_country=None, threat_lists=True, lookup_lists=lambda _ip: "abuseipdb"
+    ) == Decision(False, Rule.THREAT_LIST, None, "abuseipdb")
+
+
+def test_check_reports_listed_ids() -> None:
+    result = check(
+        remote=SCANNER,
+        trusted=(),
+        is_unlocked=lambda _ip: False,
+        login_lock=True,
+        country_filter=True,
+        lookup_country=lambda _ip: "NL",
+        allowed_countries=frozenset({"NL"}),
+        threat_lists=True,
+        lookup_lists=lambda _ip: "ipsum",
+        listed_in=lambda _ip: ("blocklist_de", "ipsum"),
+    )
+    assert result.listed == ("blocklist_de", "ipsum")
+    assert result.access == Decision(False, Rule.THREAT_LIST, "NL", "ipsum")
+
+
+def test_check_never_lists_non_global_clients() -> None:
+    result = check(
+        remote="100.64.1.2",
+        trusted=(),
+        is_unlocked=lambda _ip: False,
+        login_lock=True,
+        country_filter=True,
+        lookup_country=lambda _ip: None,
+        allowed_countries=frozenset({"NL"}),
+        threat_lists=True,
+        lookup_lists=_never,
+        listed_in=_never,
+    )
+    assert result.listed == ()

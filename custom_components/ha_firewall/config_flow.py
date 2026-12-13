@@ -9,18 +9,21 @@ import secrets
 import time
 from typing import Any
 
+import aiohttp
 from homeassistant.config_entries import (
     ConfigEntry,
     ConfigFlow,
     ConfigFlowResult,
     OptionsFlow,
 )
-from homeassistant.core import callback
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.generated.countries import COUNTRIES
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.http import current_request
 from homeassistant.helpers.network import NoURLAvailableError, get_url
 from homeassistant.helpers.selector import (
+    BooleanSelector,
     NumberSelector,
     NumberSelectorConfig,
     NumberSelectorMode,
@@ -29,24 +32,38 @@ from homeassistant.helpers.selector import (
     SelectSelectorMode,
     TextSelector,
     TextSelectorConfig,
+    TextSelectorType,
 )
+from homeassistant.util import dt as dt_util
 import probatio
 import pyotp
 
 from .const import (
+    CONF_ABUSEIPDB_KEY,
     CONF_ALLOWED_ASNS,
     CONF_ALLOWED_COUNTRIES,
     CONF_ENROLLED_COUNTER,
+    CONF_FRONT_DOOR_COUNTRY,
+    CONF_IPSUM_MIN_SCORE,
+    CONF_JAIL_DAYS,
+    CONF_THREAT_LISTS,
     CONF_TOTP_SECRET,
     CONF_TRUSTED_NETWORKS,
     CONF_UNLOCK_ID,
     CONF_UNLOCK_MINUTES,
     DEFAULT_ALLOWED_ASNS,
     DEFAULT_ALLOWED_COUNTRIES,
+    DEFAULT_FRONT_DOOR_COUNTRY,
+    DEFAULT_IPSUM_MIN_SCORE,
+    DEFAULT_JAIL_DAYS,
     DEFAULT_TRUSTED_NETWORKS,
     DEFAULT_UNLOCK_MINUTES,
     DOMAIN,
+    GEOIP_USER_AGENT,
+    MAX_IPSUM_SCORE,
+    MAX_JAIL_DAYS,
     MAX_UNLOCK_MINUTES,
+    MIN_IPSUM_SCORE,
     MIN_UNLOCK_MINUTES,
     UNLOCK_PATH_PREFIX,
 )
@@ -54,6 +71,7 @@ from .hook import forwarded_for, is_remote_ui_request
 from .rules import (
     AsnInfo,
     check,
+    clamp_jail_days,
     clamp_minutes,
     format_asn,
     parse_asns,
@@ -61,6 +79,7 @@ from .rules import (
     sanitize,
 )
 from .runtime import FirewallRuntime, active
+from .threatlists import CATALOGUE, clamp_ipsum_score, clean_selection
 from .unlock import (
     UNLOCK_MANAGER_KEY,
     UnlockManager,
@@ -137,8 +156,74 @@ def _settings_schema(defaults: Mapping[str, Any]) -> probatio.Schema:
                     mode=NumberSelectorMode.BOX,
                 )
             ),
+            probatio.Required(
+                CONF_JAIL_DAYS,
+                default=defaults.get(CONF_JAIL_DAYS, DEFAULT_JAIL_DAYS),
+            ): NumberSelector(
+                NumberSelectorConfig(
+                    min=0, max=MAX_JAIL_DAYS, step=1, mode=NumberSelectorMode.BOX
+                )
+            ),
+            probatio.Required(
+                CONF_FRONT_DOOR_COUNTRY,
+                default=bool(
+                    defaults.get(CONF_FRONT_DOOR_COUNTRY, DEFAULT_FRONT_DOOR_COUNTRY)
+                ),
+            ): BooleanSelector(),
         }
     )
+
+
+def _lists_schema(defaults: Mapping[str, Any]) -> probatio.Schema:
+    """Schema of the threat lists step; the AbuseIPDB key is never pre-filled."""
+    return probatio.Schema(
+        {
+            probatio.Required(
+                CONF_THREAT_LISTS,
+                default=sorted(clean_selection(defaults.get(CONF_THREAT_LISTS, []))),
+            ): SelectSelector(
+                SelectSelectorConfig(
+                    options=list(CATALOGUE),
+                    multiple=True,
+                    mode=SelectSelectorMode.LIST,
+                    translation_key="threat_list",
+                )
+            ),
+            probatio.Optional(CONF_ABUSEIPDB_KEY, default=""): TextSelector(
+                TextSelectorConfig(type=TextSelectorType.PASSWORD)
+            ),
+            probatio.Required(
+                CONF_IPSUM_MIN_SCORE,
+                default=defaults.get(CONF_IPSUM_MIN_SCORE, DEFAULT_IPSUM_MIN_SCORE),
+            ): NumberSelector(
+                NumberSelectorConfig(
+                    min=MIN_IPSUM_SCORE, max=MAX_IPSUM_SCORE, step=1, mode=NumberSelectorMode.BOX
+                )
+            ),
+        }
+    )
+
+
+_ABUSEIPDB_CHECK = "https://api.abuseipdb.com/api/v2/check"
+
+
+async def async_validate_abuseipdb_key(hass: HomeAssistant, key: str) -> str:
+    """One `check` call (not the 5-per-day blacklist budget): ok, invalid or unreachable."""
+    try:
+        async with async_get_clientsession(hass).get(
+            _ABUSEIPDB_CHECK,
+            params={"ipAddress": "8.8.8.8", "maxAgeInDays": "1"},
+            headers={"Key": key, "Accept": "application/json", "User-Agent": GEOIP_USER_AGENT},
+            allow_redirects=False,
+            timeout=aiohttp.ClientTimeout(total=20),
+        ) as resp:
+            if resp.status == 200:
+                return "ok"
+            if resp.status in (401, 403):
+                return "invalid"
+            return "unreachable"
+    except (aiohttp.ClientError, TimeoutError):
+        return "unreachable"
 
 
 def _validate_settings(
@@ -168,11 +253,17 @@ def _validate_settings(
         )
     except ValueError:
         minutes = DEFAULT_UNLOCK_MINUTES
+    try:
+        jail_days = clamp_jail_days(user_input.get(CONF_JAIL_DAYS, DEFAULT_JAIL_DAYS))
+    except ValueError:
+        jail_days = DEFAULT_JAIL_DAYS
     cleaned = {
         CONF_ALLOWED_COUNTRIES: countries,
         CONF_TRUSTED_NETWORKS: networks,
         CONF_UNLOCK_MINUTES: minutes,
+        CONF_JAIL_DAYS: jail_days,
         CONF_ALLOWED_ASNS: asns,
+        CONF_FRONT_DOOR_COUNTRY: user_input.get(CONF_FRONT_DOOR_COUNTRY) is True,
     }
     return cleaned, errors
 
@@ -214,6 +305,13 @@ _CHECK_KEYS = (
     "country_filter",
     "login_result",
     "access_result",
+    "tripwire",
+    "jailed",
+    "jail_category",
+    "jail_since",
+    "jail_until",
+    "threat_lists",
+    "listed",
 )
 
 
@@ -320,7 +418,7 @@ class FirewallOptionsFlow(_TotpStepMixin, OptionsFlow):
         """Show the menu."""
         return self.async_show_menu(
             step_id="init",
-            menu_options=["settings", "check_connection", "reset_unlock"],
+            menu_options=["settings", "threat_lists", "check_connection", "reset_unlock"],
         )
 
     async def async_step_check_connection(
@@ -361,7 +459,29 @@ class FirewallOptionsFlow(_TotpStepMixin, OptionsFlow):
             forwarded_for=chain,
             lookup_asn=asn_db.lookup if asn_loaded else None,
             allowed_asns=s.allowed_asns,
+            tripwire=rt.tripwire,
+            is_jailed=lambda ip: rt.jail.peek(ip) is not None,
+            threat_lists=rt.threat_lists,
+            lookup_lists=rt.threat.lookup_id if rt.threat is not None else None,
+            listed_in=rt.threat.listed_ids if rt.threat is not None else None,
         )
+        entry = (
+            rt.jail.peek(result.ip)
+            if result.ip is not None and result.ip.is_global
+            else None
+        )
+        if entry is None:
+            jail_until = jail_since = jail_category = _NONE
+        else:
+            jail_since = dt_util.as_local(entry.since).strftime("%Y-%m-%d %H:%M")
+            # A fixed string: stored entries with any other category are
+            # rejected on load (rules.TRIPWIRE_CATEGORIES).
+            jail_category = entry.category
+            jail_until = (
+                "∞"
+                if entry.until is None
+                else dt_util.as_local(entry.until).strftime("%Y-%m-%d %H:%M")
+            )
 
         def mark(value: bool) -> str:
             return _YES if value else _NO
@@ -382,6 +502,13 @@ class FirewallOptionsFlow(_TotpStepMixin, OptionsFlow):
             "country_filter": mark(rt.country_filter),
             "login_result": _YES if result.login.allowed else _BLOCKED,
             "access_result": _YES if result.access.allowed else _BLOCKED,
+            "tripwire": mark(rt.tripwire),
+            "jailed": mark(entry is not None),
+            "jail_category": jail_category,
+            "jail_since": jail_since,
+            "jail_until": jail_until,
+            "threat_lists": mark(rt.threat_lists),
+            "listed": ", ".join(result.listed) or _NONE,
         }
 
     async def async_step_settings(
@@ -392,11 +519,49 @@ class FirewallOptionsFlow(_TotpStepMixin, OptionsFlow):
         if user_input is not None:
             cleaned, errors = _validate_settings(user_input)
             if not errors:
-                return self.async_create_entry(data=cleaned)
+                return self.async_create_entry(data={**self.config_entry.options, **cleaned})
         return self.async_show_form(
             step_id="settings",
             data_schema=_settings_schema(user_input or self.config_entry.options),
             errors=errors,
+        )
+
+    async def async_step_threat_lists(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Choose threat lists, the AbuseIPDB key and the IPsum minimum score."""
+        errors: dict[str, str] = {}
+        stored = self.config_entry.options
+        if user_input is not None:
+            selection = sorted(clean_selection(user_input.get(CONF_THREAT_LISTS, [])))
+            new_key = str(user_input.get(CONF_ABUSEIPDB_KEY) or "").strip()
+            key = new_key or str(stored.get(CONF_ABUSEIPDB_KEY) or "")
+            try:
+                score = clamp_ipsum_score(
+                    user_input.get(CONF_IPSUM_MIN_SCORE, DEFAULT_IPSUM_MIN_SCORE)
+                )
+            except ValueError:
+                score = DEFAULT_IPSUM_MIN_SCORE
+            if "abuseipdb" in selection and not key:
+                errors["base"] = "abuseipdb_key_required"
+            elif "abuseipdb" in selection and new_key:
+                outcome = await async_validate_abuseipdb_key(self.hass, new_key)
+                if outcome == "invalid":
+                    errors["base"] = "invalid_api_key"
+                elif outcome == "unreachable":
+                    errors["base"] = "abuseipdb_unreachable"
+            if not errors:
+                return self.async_create_entry(
+                    data={
+                        **stored,
+                        CONF_THREAT_LISTS: selection,
+                        CONF_ABUSEIPDB_KEY: key,
+                        CONF_IPSUM_MIN_SCORE: score,
+                    }
+                )
+        defaults = {k: v for k, v in (user_input or stored).items() if k != CONF_ABUSEIPDB_KEY}
+        return self.async_show_form(
+            step_id="threat_lists", data_schema=_lists_schema(defaults), errors=errors
         )
 
     async def async_step_reset_unlock(
