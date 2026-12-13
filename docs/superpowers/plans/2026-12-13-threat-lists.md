@@ -18,9 +18,10 @@
 - **The middleware does no I/O and schedules no executor job.** `ThreatLists.lookup_id` and `listed_ids` are pure dict lookups.
 - **The AbuseIPDB key is a credential.** It lives only in the entry options (`abuseipdb_key`) and in a private attribute of `ThreatLists` (excluded from `repr`). It is sent only as the `Key` header to `https://api.abuseipdb.com/…`, and those requests never follow a redirect (a redirect is a failed fetch). It never appears in a log line, exception message, event, entity attribute, Repairs placeholder, block log or test output. Catch errors and log only the list id plus `type(err).__name__` or the HTTP status. The options form never pre-fills it. Tests use the dummy key `"test-key-0123456789"`.
 - Rows 6–8 apply only to an identified, **global** client. Lists never match local, trusted, unlocked, unidentified or non-global clients. Row 8 comes after the jail and tripwire rows and before the login lock.
-- Every download: generic `User-Agent` (`GEOIP_USER_AGENT`); https on every hop (manual redirects, at most 3; the AbuseIPDB request follows none); status 200 or 304; conditional `If-None-Match`/`If-Modified-Since` when an ETag or Last-Modified header is known; streamed with a 16 MiB cap; 60 s timeout; at most one request per second overall (sequential, 1 s gap).
+- Every download: generic `User-Agent` (`GEOIP_USER_AGENT`); https on every hop and redirects only within the source's own host (manual, at most 3; the AbuseIPDB request follows none), so nothing is ever requested from a host outside the catalogue; status 200 or 304 (401/403 count as a key refusal only for AbuseIPDB); conditional `If-None-Match`/`If-Modified-Since` when an ETag or Last-Modified header is known; streamed with a 16 MiB cap; 60 s timeout; at most one outbound request per second overall, enforced by a shared monotonic deadline across lists, redirect hops and refresh runs. Decoding, parsing, validation, change comparison and the digest all run in the executor.
 - Validation (executor): host lines only (any line containing `/` is invalid); distinct valid **global** hosts counted (non-global dropped, not invalid). Reject the file and keep the previous version when: it looks like HTML; more than 1 % of non-comment lines are invalid; fewer than 1 000 or more than 500 000 distinct valid hosts (for IPsum counted over all scores, before the score filter); or the distinct set changes by more than 50 % against the previous accepted version, unless two consecutive downloads give the same digest.
-- Refresh: abuseipdb 6 h (at most 4 of the 5 free daily calls), blocklist_de 6 h, ipsum 24 h; after a failure wait at least 1 h; on 429 wait `Retry-After` seconds (1 h if absent); on 401/403 from AbuseIPDB stop calling until the key changes and raise Repairs `abuseipdb_key_invalid`. The last attempt/success/ETag/Last-Modified per list is persisted in the `Store` `ha_firewall.threatlists`, so a restart never spends an extra call.
+- Refresh: abuseipdb 6 h (at most 4 of the 5 free daily calls), blocklist_de 6 h, ipsum 24 h. For AbuseIPDB the 6-hour floor is persisted **before** the request is sent and holds after failures and restarts too (a call is spent when it leaves). Public lists wait at least 1 h after a failure. On 429 wait the longer of `Retry-After` (1 h if absent) and 1 h; for AbuseIPDB also at least the 6 h floor. On 401/403 from AbuseIPDB stop calling until the key changes and raise Repairs `abuseipdb_key_invalid`; the refusal survives restarts through a short non-reversible key fingerprint in the metadata (never the key). The last attempt/success/ETag/Last-Modified per list is persisted in the `Store` `ha_firewall.threatlists`.
+- Options changes take effect for lookups synchronously (`ThreatLists.set_selection` from the options listener): a deselected list stops blocking at once, and in-flight downloads or rebuilds for an older configuration are discarded (generation check before the disk write and before publishing). A large change (>50 %) needs two **consecutive** identical downloads; a 304, an invalid download or a different download in between resets the candidate.
 - Opt-in: no list is selected after install or upgrade, and nothing is downloaded until the owner selects a list. Switch `threat_lists` defaults to **on** (it only matters once a list is selected); `reset_flags` sets it on.
 - Every new rule answers the generic message `"Access denied."` (403).
 - `translations/en.json` stays byte-identical to `strings.json`; `nl.json` has the same keys and `{placeholders}`.
@@ -42,7 +43,7 @@
 | `custom_components/ha_firewall/config_flow.py` | options step `threat_lists` (selection, key, min score, key check); settings step merges options; dry-run lines |
 | `strings.json`, `translations/en.json`, `translations/nl.json` | step, selector labels, errors, switch, issues, dry run |
 | `tests/test_rules.py`, `tests/test_threatlists.py` (new), `tests/test_hook.py`, `tests/test_init.py`, `tests/test_config_flow.py` | tests |
-| `scripts/e2e/e2e.py` | threat-list stage (real downloads, optional real AbuseIPDB key from `HAFW_E2E_ABUSEIPDB_KEY`) |
+| `scripts/e2e/e2e.py`, `scripts/e2e/client_req.py` | threat-list stage (real downloads, one source at a time; optional real AbuseIPDB key from `HAFW_E2E_ABUSEIPDB_KEY`, sent over stdin, redacted) |
 | `README.md`, `docs/DESIGN.md`, `docs/TESTING.md`, `AGENTS.md` | docs |
 
 ---
@@ -628,18 +629,24 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 **Interfaces:**
 - Consumes: Task 2; `const.GEOIP_USER_AGENT`; `homeassistant.helpers.aiohttp_client.async_get_clientsession`; `Store`.
 - Produces:
-  - `Fetch(status, body, etag, last_modified, retry_after)`; `FetchError(Exception)`; `async fetch(session, spec, *, key: str = "", etag: str | None = None, last_modified: str | None = None) -> Fetch`
-  - `STORE_KEY = "ha_firewall.threatlists"`, `STORE_VERSION = 1`, `REFRESH_TICK = timedelta(minutes=30)`, `FAILURE_BACKOFF = timedelta(hours=1)`, `REQUEST_GAP = 1.0`
-  - `threat_store(hass) -> Store`
+  - `Fetch(status, body, etag, last_modified, retry_after)`; `FetchError(Exception)`.
+  - `async fetch(session, spec, *, key="", etag=None, last_modified=None, pace=None) -> Fetch`. `pace` is an optional `Callable[[], Awaitable[None]]` awaited before every outbound request, redirect hops included. Redirects are followed only within the spec's own host, over https, at most 3; the keyed source follows none. 401/403 are returned only for the keyed source; for public sources they raise `FetchError`.
+  - `STORE_KEY = "ha_firewall.threatlists"`, `STORE_VERSION = 1`, `REFRESH_TICK = timedelta(minutes=30)`, `FAILURE_BACKOFF = timedelta(hours=1)`, `REQUEST_GAP = 1.0`.
+  - `threat_store(hass) -> Store`.
   - `ThreatLists(hass, directory: Path, store: Store | None)`, with:
-    - attributes: `index: ThreatIndex`, `selection: frozenset[str]`, `ipsum_min_score: int`, `key_invalid: bool`, `loaded_ids` (property, frozenset[str]).
-    - lookups (no I/O): `lookup_id(ip) -> str | None` and `listed_ids(ip) -> tuple[str, ...]`, both limited to selected and loaded lists.
-    - state queries: `last_success(list_id) -> datetime | None`, `stale_ids(now) -> tuple[str, ...]`, `unavailable_ids() -> tuple[str, ...]` (selected, attempted at least once, not loaded).
-    - async methods: `async_load()`, `async_configure(selection, key, ipsum_min_score)`, `async_refresh(now=None)`, `async_remove()`.
+    - attributes: `index: ThreatIndex`, `selection: frozenset[str]`, `ipsum_min_score: int`, `key_invalid: bool`, `loaded_ids` (property).
+    - `set_selection(selection, key, ipsum_min_score)`: synchronous, `@callback`. It takes effect for lookups at once and invalidates in-flight work through a generation counter.
+    - async methods: `async_configure(selection, key, ipsum_min_score)` (calls `set_selection`, then loads or drops data under the lock), `async_load()`, `async_refresh(now=None)`, `async_remove()`.
+    - lookups: `lookup_id(ip) -> str | None` and `listed_ids(ip) -> tuple[str, ...]`, which intersect with the current selection.
+    - state: `last_success(list_id)`, `stale_ids(now=None)`, `unavailable_ids()`.
     - `async_add_listener(cb) -> unsubscribe`.
-    - the key is kept in `self._key` and never exposed (`__repr__` returns `"<ThreatLists>"`).
+    - the key lives in `self._key` and is never exposed (`__repr__` returns `"<ThreatLists>"`). Metadata stores only a short fingerprint of a rejected key (`sha256(key)[:12]`), never the key.
 
-- [ ] **Step 1: Write the failing tests.** Append to `tests/test_threatlists.py`. Add these imports at the top: `from datetime import timedelta`, `from pathlib import Path`, `from unittest.mock import patch`, `from homeassistant.core import HomeAssistant`, `from homeassistant.util import dt as dt_util`, and from `custom_components.ha_firewall.threatlists` additionally `STORE_KEY, Fetch, FetchError, ThreatLists, fetch, threat_store`.
+- [ ] **Step 1: Write the failing tests.** Append to `tests/test_threatlists.py`. Add these imports at the top:
+  - `import asyncio`, `from datetime import timedelta`, `from pathlib import Path`, `from unittest.mock import patch`
+  - `from homeassistant.core import HomeAssistant`, `from homeassistant.helpers.aiohttp_client import async_get_clientsession`, `from homeassistant.util import dt as dt_util`
+  - `from pytest_homeassistant.test_util.aiohttp import AiohttpClientMockResponse`
+  - additionally, from `custom_components.ha_firewall.threatlists`: `STORE_KEY, Fetch, FetchError, ThreatLists, fetch, threat_store`
 
 ```python
 # --- downloads -----------------------------------------------------------------
@@ -660,8 +667,6 @@ def _ipsum_body(n: int = 1500) -> str:
 
 
 async def test_fetch_sends_generic_agent_and_conditional_headers(hass, aioclient_mock) -> None:
-    from homeassistant.helpers.aiohttp_client import async_get_clientsession
-
     aioclient_mock.get(BL_URL, text=_body(), headers={"ETag": 'W/"1"', "Last-Modified": "x"})
     result = await fetch(
         async_get_clientsession(hass), CATALOGUE["blocklist_de"], etag='W/"0"', last_modified="y"
@@ -673,49 +678,55 @@ async def test_fetch_sends_generic_agent_and_conditional_headers(hass, aioclient
     assert "Key" not in headers
 
 
-async def test_fetch_follows_https_redirects_only(hass, aioclient_mock) -> None:
-    from homeassistant.helpers.aiohttp_client import async_get_clientsession
-
+async def test_fetch_redirects_only_within_the_source_host(hass, aioclient_mock) -> None:
     session = async_get_clientsession(hass)
-    aioclient_mock.get(BL_URL, status=302, headers={"Location": "https://mirror.example/all.txt"})
-    aioclient_mock.get("https://mirror.example/all.txt", text=_body())
-    assert (await fetch(session, CATALOGUE["blocklist_de"])).status == 200
-    aioclient_mock.clear_requests()
-    aioclient_mock.get(BL_URL, status=302, headers={"Location": "http://mirror.example/all.txt"})
-    with pytest.raises(FetchError):
-        await fetch(session, CATALOGUE["blocklist_de"])
+    same = "https://lists.blocklist.de/lists/all-new.txt"
+    aioclient_mock.get(BL_URL, status=302, headers={"Location": same})
+    aioclient_mock.get(same, text=_body())
+    paced = []
+
+    async def pace() -> None:
+        paced.append(1)
+
+    assert (await fetch(session, CATALOGUE["blocklist_de"], pace=pace)).status == 200
+    assert len(paced) == 2  # every hop is paced
+    for target in ("https://mirror.example/all.txt", "http://lists.blocklist.de/lists/all.txt"):
+        aioclient_mock.clear_requests()
+        aioclient_mock.get(BL_URL, status=302, headers={"Location": target})
+        aioclient_mock.get(target, text=_body())
+        with pytest.raises(FetchError):
+            await fetch(session, CATALOGUE["blocklist_de"])
+        assert [str(url) for _m, url, _d, _h in aioclient_mock.mock_calls] == [BL_URL]
 
 
 async def test_fetch_too_many_redirects(hass, aioclient_mock) -> None:
-    from homeassistant.helpers.aiohttp_client import async_get_clientsession
-
     aioclient_mock.get(BL_URL, status=301, headers={"Location": BL_URL})
     with pytest.raises(FetchError, match="redirects"):
         await fetch(async_get_clientsession(hass), CATALOGUE["blocklist_de"])
 
 
 async def test_fetch_abuseipdb_key_header_and_no_redirect(hass, aioclient_mock) -> None:
-    from homeassistant.helpers.aiohttp_client import async_get_clientsession
-
     session = async_get_clientsession(hass)
-    aioclient_mock.get(ABUSE_URL, status=302, headers={"Location": "https://evil.example/"})
+    aioclient_mock.get(ABUSE_URL, status=302, headers={"Location": ABUSE_URL + "?x=1"})
     with pytest.raises(FetchError) as err:
         await fetch(session, CATALOGUE["abuseipdb"], key=KEY)
     assert KEY not in str(err.value)
-    assert len(aioclient_mock.mock_calls) == 1  # the redirect target was never requested
+    assert len(aioclient_mock.mock_calls) == 1
     _m, _u, _d, headers = aioclient_mock.mock_calls[0]
     assert headers["Key"] == KEY and headers["Accept"] == "text/plain"
 
 
 async def test_fetch_statuses(hass, aioclient_mock) -> None:
-    from homeassistant.helpers.aiohttp_client import async_get_clientsession
-
     session = async_get_clientsession(hass)
     aioclient_mock.get(ABUSE_URL, status=429, headers={"Retry-After": "120"})
     assert await fetch(session, CATALOGUE["abuseipdb"], key=KEY) == Fetch(429, None, None, None, 120)
     aioclient_mock.clear_requests()
     aioclient_mock.get(ABUSE_URL, status=401)
     assert (await fetch(session, CATALOGUE["abuseipdb"], key=KEY)).status == 401
+    aioclient_mock.clear_requests()
+    aioclient_mock.get(BL_URL, status=403)  # a public feed's refusal is a plain failure
+    with pytest.raises(FetchError, match="HTTP 403"):
+        await fetch(session, CATALOGUE["blocklist_de"])
     aioclient_mock.clear_requests()
     aioclient_mock.get(BL_URL, status=304)
     assert (await fetch(session, CATALOGUE["blocklist_de"], etag="e")).status == 304
@@ -726,8 +737,6 @@ async def test_fetch_statuses(hass, aioclient_mock) -> None:
 
 
 async def test_fetch_size_cap(hass, aioclient_mock) -> None:
-    from homeassistant.helpers.aiohttp_client import async_get_clientsession
-
     aioclient_mock.get(BL_URL, content=b"1" * 200)
     with patch.object(tl, "MAX_BYTES", 100), pytest.raises(FetchError, match="size"):
         await fetch(async_get_clientsession(hass), CATALOGUE["blocklist_de"])
@@ -736,8 +745,18 @@ async def test_fetch_size_cap(hass, aioclient_mock) -> None:
 # --- manager -------------------------------------------------------------------
 
 
+@pytest.fixture(autouse=True)
+def _no_gap():
+    with patch.object(tl, "REQUEST_GAP", 0):
+        yield
+
+
 @pytest.fixture
 def lists(hass: HomeAssistant, tmp_path: Path) -> ThreatLists:
+    return ThreatLists(hass, tmp_path / "threatlists", threat_store(hass))
+
+
+def _fresh(hass: HomeAssistant, tmp_path: Path) -> ThreatLists:
     return ThreatLists(hass, tmp_path / "threatlists", threat_store(hass))
 
 
@@ -756,8 +775,7 @@ async def test_refresh_downloads_validates_and_indexes(lists, aioclient_mock, ha
     aioclient_mock.get(BL_URL, text=_body(), headers={"ETag": 'W/"1"'})
     await lists.async_load()
     await _configure(lists, "blocklist_de")
-    with patch.object(tl, "REQUEST_GAP", 0):
-        await lists.async_refresh()
+    await lists.async_refresh()
     assert lists.lookup_id(ip_address(LISTED)) == "blocklist_de"
     assert lists.listed_ids(ip_address(LISTED)) == ("blocklist_de",)
     assert lists.loaded_ids == frozenset({"blocklist_de"})
@@ -770,20 +788,17 @@ async def test_refresh_respects_interval_and_restart(lists, hass, tmp_path, aioc
     aioclient_mock.get(BL_URL, text=_body())
     await lists.async_load()
     await _configure(lists, "blocklist_de")
-    with patch.object(tl, "REQUEST_GAP", 0):
-        await lists.async_refresh()
-        await lists.async_refresh()  # not due yet
+    t = dt_util.utcnow()
+    await lists.async_refresh(t)
+    await lists.async_refresh(t + timedelta(hours=1))  # not due yet
     assert aioclient_mock.call_count == 1
-    again = ThreatLists(hass, tmp_path / "threatlists", threat_store(hass))
+    again = _fresh(hass, tmp_path)
     await again.async_load()
     await again.async_configure(frozenset({"blocklist_de"}), "", 2)
     assert again.lookup_id(ip_address(LISTED)) == "blocklist_de"  # from the raw file
-    with patch.object(tl, "REQUEST_GAP", 0):
-        await again.async_refresh()
-    assert aioclient_mock.call_count == 1  # restart spent no extra download
-    later = dt_util.utcnow() + timedelta(hours=6, seconds=1)
-    with patch.object(tl, "REQUEST_GAP", 0):
-        await again.async_refresh(later)
+    await again.async_refresh(t + timedelta(hours=2))
+    assert aioclient_mock.call_count == 1  # a restart spends no extra download
+    await again.async_refresh(t + timedelta(hours=6, seconds=1))
     assert aioclient_mock.call_count == 2
 
 
@@ -791,44 +806,59 @@ async def test_rejected_download_keeps_previous(lists, aioclient_mock) -> None:
     aioclient_mock.get(BL_URL, text=_body())
     await lists.async_load()
     await _configure(lists, "blocklist_de")
-    with patch.object(tl, "REQUEST_GAP", 0):
-        await lists.async_refresh()
+    t = dt_util.utcnow()
+    await lists.async_refresh(t)
     aioclient_mock.clear_requests()
     aioclient_mock.get(BL_URL, text="<html>maintenance</html>")
-    with patch.object(tl, "REQUEST_GAP", 0):
-        await lists.async_refresh(dt_util.utcnow() + timedelta(hours=7))
+    await lists.async_refresh(t + timedelta(hours=7))
     assert lists.lookup_id(ip_address(LISTED)) == "blocklist_de"
 
 
-async def test_large_change_needs_two_identical_downloads(lists, aioclient_mock) -> None:
+async def test_large_change_needs_two_consecutive_identical_downloads(lists, aioclient_mock) -> None:
     aioclient_mock.get(BL_URL, text=_body())
     await lists.async_load()
     await _configure(lists, "blocklist_de")
-    with patch.object(tl, "REQUEST_GAP", 0):
-        await lists.async_refresh()
-    other = _body(1500, "46.0.0.0")  # 100 % changed
     t = dt_util.utcnow()
-    for hours, expected in ((7, "blocklist_de"), (14, None)):
+    await lists.async_refresh(t)
+    other = _body(1500, "46.0.0.0")  # 100 % changed
+
+    async def serve(hours: int, **kw) -> None:
         aioclient_mock.clear_requests()
-        aioclient_mock.get(BL_URL, text=other)
-        with patch.object(tl, "REQUEST_GAP", 0):
-            await lists.async_refresh(t + timedelta(hours=hours))
-        assert lists.lookup_id(ip_address(LISTED)) == expected
+        aioclient_mock.get(BL_URL, **kw)
+        await lists.async_refresh(t + timedelta(hours=hours))
+
+    await serve(7, text=other)  # candidate recorded, not accepted
+    assert lists.lookup_id(ip_address(LISTED)) == "blocklist_de"
+    await serve(14, status=304)  # the accepted version again: candidate reset
+    await serve(21, text=other)  # first sighting again, not accepted
+    assert lists.lookup_id(ip_address(LISTED)) == "blocklist_de"
+    await serve(28, text="<html>x</html>")  # invalid in between: candidate reset
+    await serve(35, text=other)
+    assert lists.lookup_id(ip_address(LISTED)) == "blocklist_de"
+    await serve(42, text=other)  # second consecutive identical download: accepted
+    assert lists.lookup_id(ip_address(LISTED)) is None
     assert lists.lookup_id(ip_address("46.0.0.7")) == "blocklist_de"
 
 
-async def test_failure_backoff_one_hour(lists, aioclient_mock) -> None:
+async def test_public_failure_backoff_and_short_retry_after(lists, aioclient_mock) -> None:
     aioclient_mock.get(BL_URL, status=500)
     await lists.async_load()
     await _configure(lists, "blocklist_de")
     t = dt_util.utcnow()
-    with patch.object(tl, "REQUEST_GAP", 0):
-        await lists.async_refresh(t)
-        await lists.async_refresh(t + timedelta(minutes=30))
-        assert aioclient_mock.call_count == 1
-        await lists.async_refresh(t + timedelta(hours=1, seconds=1))
+    await lists.async_refresh(t)
+    await lists.async_refresh(t + timedelta(minutes=30))
+    assert aioclient_mock.call_count == 1
+    await lists.async_refresh(t + timedelta(hours=1, seconds=1))
     assert aioclient_mock.call_count == 2
     assert lists.unavailable_ids() == ("blocklist_de",)
+    aioclient_mock.clear_requests()
+    aioclient_mock.get(BL_URL, status=429, headers={"Retry-After": "60"})
+    t2 = t + timedelta(hours=3)
+    await lists.async_refresh(t2)
+    await lists.async_refresh(t2 + timedelta(minutes=2))  # short Retry-After, but 1 h backoff
+    assert aioclient_mock.call_count == 1
+    await lists.async_refresh(t2 + timedelta(hours=1, seconds=1))
+    assert aioclient_mock.call_count == 2
 
 
 async def test_304_counts_as_success(lists, aioclient_mock) -> None:
@@ -836,42 +866,82 @@ async def test_304_counts_as_success(lists, aioclient_mock) -> None:
     await lists.async_load()
     await _configure(lists, "blocklist_de")
     t = dt_util.utcnow()
-    with patch.object(tl, "REQUEST_GAP", 0):
-        await lists.async_refresh(t)
+    await lists.async_refresh(t)
     aioclient_mock.clear_requests()
     aioclient_mock.get(BL_URL, status=304)
-    with patch.object(tl, "REQUEST_GAP", 0):
-        await lists.async_refresh(t + timedelta(hours=7))
+    await lists.async_refresh(t + timedelta(hours=7))
     assert lists.last_success("blocklist_de") == t + timedelta(hours=7)
     assert lists.lookup_id(ip_address(LISTED)) == "blocklist_de"
 
 
-async def test_abuseipdb_budget_429_and_invalid_key(lists, aioclient_mock, caplog) -> None:
+async def test_abuseipdb_six_hour_floor_survives_failure_and_restart(lists, hass, tmp_path, aioclient_mock) -> None:
+    aioclient_mock.get(ABUSE_URL, status=500)
     await lists.async_load()
     await _configure(lists, "abuseipdb", key=KEY)
     t = dt_util.utcnow()
-    aioclient_mock.get(ABUSE_URL, status=429, headers={"Retry-After": "7200"})
-    with patch.object(tl, "REQUEST_GAP", 0):
-        await lists.async_refresh(t)
-        await lists.async_refresh(t + timedelta(hours=1, minutes=59))
-    assert aioclient_mock.call_count == 1  # waited for Retry-After
-    aioclient_mock.clear_requests()
+    await lists.async_refresh(t)
+    await lists.async_refresh(t + timedelta(hours=1, seconds=1))  # failure, but 6 h floor
+    assert aioclient_mock.call_count == 1
+    again = _fresh(hass, tmp_path)
+    await again.async_load()
+    await again.async_configure(frozenset({"abuseipdb"}), KEY, 2)
+    await again.async_refresh(t + timedelta(hours=5))
+    assert aioclient_mock.call_count == 1
+    await again.async_refresh(t + timedelta(hours=6, seconds=1))
+    assert aioclient_mock.call_count == 2
+
+
+async def test_abuseipdb_attempt_is_persisted_before_the_request(lists, aioclient_mock, hass_storage) -> None:
+    await lists.async_load()
+    await _configure(lists, "abuseipdb", key=KEY)
+    seen = {}
+
+    async def record(method, url, data):
+        seen["meta"] = dict(hass_storage[STORE_KEY]["data"]["lists"]["abuseipdb"])
+        return AiohttpClientMockResponse(method, url, status=500)
+
+    aioclient_mock.get(ABUSE_URL, side_effect=record)
+    await lists.async_refresh()
+    assert seen["meta"]["next_allowed"] is not None  # saved before sending
+
+
+async def test_abuseipdb_long_retry_after_extends_the_floor(lists, aioclient_mock) -> None:
+    aioclient_mock.get(ABUSE_URL, status=429, headers={"Retry-After": "30000"})
+    await lists.async_load()
+    await _configure(lists, "abuseipdb", key=KEY)
+    t = dt_util.utcnow()
+    await lists.async_refresh(t)
+    await lists.async_refresh(t + timedelta(hours=6, seconds=1))
+    assert aioclient_mock.call_count == 1
+    await lists.async_refresh(t + timedelta(seconds=30001))
+    assert aioclient_mock.call_count == 2
+
+
+async def test_invalid_key_only_for_keyed_source_and_persisted(lists, hass, tmp_path, aioclient_mock, caplog) -> None:
     aioclient_mock.get(ABUSE_URL, status=401)
-    with patch.object(tl, "REQUEST_GAP", 0):
-        await lists.async_refresh(t + timedelta(hours=2, seconds=1))
-        assert lists.key_invalid is True
-        await lists.async_refresh(t + timedelta(days=2))
-    assert aioclient_mock.call_count == 1  # stopped until the key changes
-    await _configure(lists, "abuseipdb", key=KEY + "x")
-    assert lists.key_invalid is False
+    aioclient_mock.get(BL_URL, status=401)
+    await lists.async_load()
+    await _configure(lists, "abuseipdb", "blocklist_de", key=KEY)
+    t = dt_util.utcnow()
+    await lists.async_refresh(t)
+    assert lists.key_invalid is True
+    assert lists.unavailable_ids() == ("abuseipdb", "blocklist_de")
+    await lists.async_refresh(t + timedelta(days=2))
+    assert [str(u) for _m, u, _d, _h in aioclient_mock.mock_calls].count(ABUSE_URL) == 1
+    again = _fresh(hass, tmp_path)
+    await again.async_load()
+    await again.async_configure(frozenset({"abuseipdb"}), KEY, 2)
+    assert again.key_invalid is True  # same key still refused after a restart
+    await again.async_configure(frozenset({"abuseipdb"}), KEY + "x", 2)
+    assert again.key_invalid is False
     assert KEY not in caplog.text and KEY not in repr(lists)
+    assert KEY not in str(again._meta)
 
 
 async def test_abuseipdb_without_key_is_not_called(lists, aioclient_mock) -> None:
     await lists.async_load()
     await _configure(lists, "abuseipdb", key="")
-    with patch.object(tl, "REQUEST_GAP", 0):
-        await lists.async_refresh()
+    await lists.async_refresh()
     assert aioclient_mock.call_count == 0
 
 
@@ -879,24 +949,61 @@ async def test_ipsum_score_change_refilters_from_disk(lists, aioclient_mock) -> 
     aioclient_mock.get(IPSUM_URL, text=_ipsum_body())
     await lists.async_load()
     await _configure(lists, "ipsum", score=2)
-    with patch.object(tl, "REQUEST_GAP", 0):
-        await lists.async_refresh()
+    await lists.async_refresh()
     score1 = ip_address(_hosts(1500)[0])  # index 0 has score 1
     assert lists.lookup_id(score1) is None
     await _configure(lists, "ipsum", score=1)
     assert lists.lookup_id(score1) == "ipsum"
-    assert aioclient_mock.call_count == 1  # no new download
+    assert aioclient_mock.call_count == 1
 
 
-async def test_deselect_drops_list_and_late_rebuild_is_discarded(lists, aioclient_mock) -> None:
+async def test_deselect_takes_effect_at_once_during_a_stalled_download(lists, aioclient_mock) -> None:
     aioclient_mock.get(BL_URL, text=_body())
     await lists.async_load()
+    await _configure(lists, "blocklist_de", "ipsum")
+    t = dt_util.utcnow()
+    aioclient_mock.get(IPSUM_URL, text=_ipsum_body())
+    await lists.async_refresh(t)
+    assert lists.lookup_id(ip_address(LISTED)) == "blocklist_de"
+    gate = asyncio.Event()
+
+    async def stalled(method, url, data):
+        await gate.wait()
+        return AiohttpClientMockResponse(method, url, text=_body(1500, "47.0.0.0"))
+
+    aioclient_mock.clear_requests()
+    aioclient_mock.get(BL_URL, side_effect=stalled)
+    task = asyncio.create_task(lists.async_refresh(t + timedelta(hours=7)))
+    await asyncio.sleep(0)
+    lists.set_selection(frozenset({"ipsum"}), "", 2)  # synchronous, while the fetch hangs
+    assert lists.lookup_id(ip_address(LISTED)) in (None, "ipsum")
+    assert "blocklist_de" not in lists.listed_ids(ip_address(LISTED))
+    gate.set()
+    await task
+    assert lists.lookup_id(ip_address("47.0.0.7")) is None  # late result discarded
+    assert (lists._directory / "blocklist_de.txt").read_text() == _body()  # not overwritten
+
+
+async def test_remove_during_a_stalled_download(lists, aioclient_mock, hass_storage) -> None:
+    await lists.async_load()
     await _configure(lists, "blocklist_de")
-    with patch.object(tl, "REQUEST_GAP", 0):
-        await lists.async_refresh()
-    await _configure(lists)  # deselect everything
+    gate = asyncio.Event()
+
+    async def stalled(method, url, data):
+        await gate.wait()
+        return AiohttpClientMockResponse(method, url, text=_body())
+
+    aioclient_mock.get(BL_URL, side_effect=stalled)
+    task = asyncio.create_task(lists.async_refresh())
+    await asyncio.sleep(0)
+    remove = asyncio.create_task(lists.async_remove())
+    await asyncio.sleep(0)
     assert lists.lookup_id(ip_address(LISTED)) is None
-    assert lists.listed_ids(ip_address(LISTED)) == ()
+    gate.set()
+    await task
+    await remove
+    assert not (lists._directory / "blocklist_de.txt").exists()
+    assert STORE_KEY not in hass_storage
 
 
 async def test_stale_ids(lists, aioclient_mock) -> None:
@@ -904,27 +1011,18 @@ async def test_stale_ids(lists, aioclient_mock) -> None:
     await lists.async_load()
     await _configure(lists, "blocklist_de")
     t = dt_util.utcnow()
-    with patch.object(tl, "REQUEST_GAP", 0):
-        await lists.async_refresh(t)
+    await lists.async_refresh(t)
     assert lists.stale_ids(t + timedelta(days=2)) == ()
     assert lists.stale_ids(t + timedelta(days=3, seconds=1)) == ("blocklist_de",)
-
-
-async def test_remove_deletes_files_and_store(lists, aioclient_mock, hass_storage) -> None:
-    aioclient_mock.get(BL_URL, text=_body())
-    await lists.async_load()
-    await _configure(lists, "blocklist_de")
-    with patch.object(tl, "REQUEST_GAP", 0):
-        await lists.async_refresh()
-    await lists.async_remove()
-    assert not (lists._directory / "blocklist_de.txt").exists()
-    assert STORE_KEY not in hass_storage
-    assert lists.lookup_id(ip_address(LISTED)) is None
 ```
 
 - [ ] **Step 2: Run them to verify they fail** (`ImportError: fetch`).
 
-- [ ] **Step 3: Implement.** Append to `threatlists.py`. Add these imports at the top of the module: `import asyncio`, `from collections.abc import Callable`, `from datetime import datetime`, `import logging`, `import os`, `from pathlib import Path`, `from typing import Any`, `import aiohttp`, `from yarl import URL`, `from homeassistant.core import HomeAssistant, callback`, `from homeassistant.helpers.aiohttp_client import async_get_clientsession`, `from homeassistant.helpers.storage import Store`, `from homeassistant.util import dt as dt_util`, and `GEOIP_USER_AGENT` from `.const`.
+- [ ] **Step 3: Implement.** In `ListSpec` (Task 2 code), nothing changes; the permitted host is the host of `spec.url`. Append to `threatlists.py`, adding these imports at the top:
+  - `import asyncio`, `from collections.abc import Awaitable, Callable`, `from datetime import datetime`, `import logging`, `import os`, `from pathlib import Path`, `import time`, `from typing import Any`
+  - `import aiohttp`, `from yarl import URL`
+  - `from homeassistant.core import HomeAssistant, callback`, `from homeassistant.helpers.aiohttp_client import async_get_clientsession`, `from homeassistant.helpers.storage import Store`, `from homeassistant.util import dt as dt_util`
+  - `GEOIP_USER_AGENT` from `.const`
 
 ```python
 _LOGGER = logging.getLogger(__name__)
@@ -933,14 +1031,14 @@ STORE_KEY = "ha_firewall.threatlists"
 STORE_VERSION = 1
 REFRESH_TICK = timedelta(minutes=30)
 FAILURE_BACKOFF = timedelta(hours=1)
-REQUEST_GAP = 1.0  # seconds between downloads (at most one request per second)
+REQUEST_GAP = 1.0  # seconds between outbound requests (shared, incl. redirect hops)
 _MAX_REDIRECTS = 3
 _REDIRECTS = (301, 302, 303, 307, 308)
 _CHUNK = 64 * 1024
 
 
 class FetchError(Exception):
-    """A failed download (message never contains a credential)."""
+    """A failed download (the message never contains a credential)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -968,8 +1066,14 @@ async def fetch(
     key: str = "",
     etag: str | None = None,
     last_modified: str | None = None,
+    pace: Callable[[], Awaitable[None]] | None = None,
 ) -> Fetch:
-    """Download one list; https on every hop; the keyed request follows no redirect."""
+    """Download one list.
+
+    https on every hop; redirects only within the source's own host (at most
+    three); the keyed source follows no redirect, so its key never reaches
+    another URL.
+    """
     headers = {"User-Agent": GEOIP_USER_AGENT}
     if spec.keyed:
         headers["Key"] = key
@@ -978,10 +1082,13 @@ async def fetch(
         headers["If-None-Match"] = etag
     if last_modified:
         headers["If-Modified-Since"] = last_modified
-    url = URL(spec.url)
+    origin = URL(spec.url)
+    url = origin
     for _hop in range(_MAX_REDIRECTS + 1):
-        if url.scheme != "https":
-            raise FetchError("non-https hop")
+        if url.scheme != "https" or url.host != origin.host:
+            raise FetchError("redirect outside the source host refused")
+        if pace is not None:
+            await pace()
         async with session.get(
             url,
             headers=headers,
@@ -1000,7 +1107,7 @@ async def fetch(
                 return Fetch(304, None, etag, last_modified, None)
             if resp.status == 429:
                 return Fetch(429, None, None, None, _int_or_none(resp.headers.get("Retry-After")))
-            if resp.status in (401, 403):
+            if resp.status in (401, 403) and spec.keyed:
                 return Fetch(resp.status, None, None, None, None)
             if resp.status != 200:
                 raise FetchError(f"HTTP {resp.status}")
@@ -1033,6 +1140,11 @@ def _dt(value: object) -> datetime | None:
         return None
 
 
+def _key_mark(key: str) -> str:
+    """Short, non-reversible marker of a refused key (the key is never stored)."""
+    return hashlib.sha256(key.encode()).hexdigest()[:12]
+
+
 def _read(path: Path) -> str | None:
     try:
         return path.read_text(encoding="utf-8", errors="replace")
@@ -1047,7 +1159,8 @@ def _write(path: Path, data: bytes) -> None:
     os.replace(tmp, path)
 
 
-def _remove_dir(directory: Path) -> None:
+def remove_dir(directory: Path) -> None:
+    """Delete the raw list files and their directory (entry removal)."""
     if not directory.is_dir():
         return
     for child in directory.iterdir():
@@ -1056,12 +1169,23 @@ def _remove_dir(directory: Path) -> None:
 
 
 def _parse_checked(list_id: str, text: str, score: int) -> tuple[Parsed | None, str | None]:
-    """Executor: parse and validate one list body."""
+    """Executor: parse and validate a stored list."""
     if looks_like_html(text):
         return None, "looks like HTML"
     parsed = parse_list(list_id, text, ipsum_min_score=score)
     reason = check_parsed(parsed, CATALOGUE[list_id])
     return (None, reason) if reason else (parsed, None)
+
+
+def _prepare(
+    list_id: str, body: bytes, score: int, previous: Parsed | None
+) -> tuple[Parsed | None, str | None, float, str | None]:
+    """Executor: decode, parse, validate, compare and fingerprint a download."""
+    parsed, reason = _parse_checked(list_id, body.decode("utf-8", errors="replace"), score)
+    if parsed is None:
+        return None, reason, 0.0, None
+    share = change_share(previous, parsed)
+    return parsed, None, share, digest(parsed) if share > MAX_CHANGE_SHARE else None
 
 
 class ThreatLists:
@@ -1084,6 +1208,7 @@ class ThreatLists:
         self._generation = 0
         self._listeners: list[Callable[[], None]] = []
         self._lock = asyncio.Lock()
+        self._next_request = 0.0  # time.monotonic() deadline shared by all requests
 
     def __repr__(self) -> str:
         """Never show the key."""
@@ -1103,12 +1228,12 @@ class ThreatLists:
         return mask
 
     def lookup_id(self, ip: IPAddress) -> str | None:
-        """First selected, loaded list holding the address, or None."""
+        """First currently selected, loaded list holding the address, or None."""
         found = ids_in(self.index.lookup(ip) & self._mask())
         return found[0] if found else None
 
     def listed_ids(self, ip: IPAddress) -> tuple[str, ...]:
-        """Every selected, loaded list holding the address (dry run)."""
+        """Every currently selected, loaded list holding the address (dry run)."""
         return ids_in(self.index.lookup(ip) & self._mask())
 
     # --- state for Repairs ----------------------------------------------------
@@ -1118,7 +1243,7 @@ class ThreatLists:
         return _dt(self._meta.get(list_id, {}).get("last_success"))
 
     def stale_ids(self, now: datetime | None = None) -> tuple[str, ...]:
-        """Selected lists whose last success is older than STALE_AFTER."""
+        """Loaded lists whose last success is older than STALE_AFTER."""
         now = now or dt_util.utcnow()
         return tuple(
             list_id
@@ -1153,35 +1278,30 @@ class ThreatLists:
         for cb in list(self._listeners):
             cb()
 
-    # --- lifecycle ------------------------------------------------------------
+    # --- configuration --------------------------------------------------------
 
-    async def async_load(self) -> None:
-        """Read the metadata (raw files are read by async_configure)."""
-        if self._store is not None:
-            try:
-                data = await self._store.async_load()
-            except Exception as err:  # noqa: BLE001 - start without metadata
-                _LOGGER.error("HA Firewall: could not load threat-list metadata (%s)", type(err).__name__)
-                data = None
-            lists = data.get("lists") if isinstance(data, dict) else None
-            if isinstance(lists, dict):
-                self._meta = {k: dict(v) for k, v in lists.items() if k in CATALOGUE and isinstance(v, dict)}
-        self._notify()
+    @callback
+    def set_selection(self, selection: frozenset[str], key: str, ipsum_min_score: int) -> None:
+        """Apply new options synchronously: lookups follow at once; in-flight work is void."""
+        self.selection = frozenset(selection) & frozenset(CATALOGUE)
+        if key != self._key:
+            self._key = key
+        mark = self._meta.get("abuseipdb", {}).get("key_refused")
+        self.key_invalid = bool(key) and mark == _key_mark(key)
+        if ipsum_min_score != self.ipsum_min_score:
+            self.ipsum_min_score = ipsum_min_score
+            self._parsed.pop("ipsum", None)
+        self._generation += 1
 
     async def async_configure(
         self, selection: frozenset[str], key: str, ipsum_min_score: int
     ) -> None:
         """Apply options: drop deselected lists, load newly selected ones from disk."""
+        self.set_selection(selection, key, ipsum_min_score)
         async with self._lock:
-            if key != self._key:
-                self.key_invalid = False
-            self._key = key
-            rescore = ipsum_min_score != self.ipsum_min_score
-            self.ipsum_min_score = ipsum_min_score
-            self.selection = frozenset(selection) & frozenset(CATALOGUE)
-            self._generation += 1
+            generation = self._generation
             for list_id in list(self._parsed):
-                if list_id not in self.selection or (list_id == "ipsum" and rescore):
+                if list_id not in self.selection:
                     del self._parsed[list_id]
             for list_id in self.selection - set(self._parsed):
                 text = await self._hass.async_add_executor_job(
@@ -1192,20 +1312,40 @@ class ThreatLists:
                 parsed, reason = await self._hass.async_add_executor_job(
                     _parse_checked, list_id, text, self.ipsum_min_score
                 )
+                if generation != self._generation:
+                    return  # newer options arrived; that call finishes the job
                 if parsed is not None:
                     self._parsed[list_id] = parsed
                 else:
                     _LOGGER.warning("HA Firewall: stored list %s rejected (%s)", list_id, reason)
-            await self._rebuild()
+            await self._rebuild(generation)
         self._notify()
 
-    async def _rebuild(self) -> None:
-        """Build the index for the selected lists in the executor; publish once."""
-        generation = self._generation
+    async def _rebuild(self, generation: int) -> None:
+        """Build the index in the executor; publish only for the current generation."""
         wanted = {k: v for k, v in self._parsed.items() if k in self.selection}
         index = await self._hass.async_add_executor_job(ThreatIndex.build, wanted)
         if generation == self._generation:
             self.index = index
+
+    # --- lifecycle ------------------------------------------------------------
+
+    async def async_load(self) -> None:
+        """Read the metadata (raw files are read by async_configure)."""
+        if self._store is not None:
+            try:
+                data = await self._store.async_load()
+            except Exception as err:  # noqa: BLE001 - start without metadata
+                _LOGGER.error(
+                    "HA Firewall: could not load threat-list metadata (%s)", type(err).__name__
+                )
+                data = None
+            lists = data.get("lists") if isinstance(data, dict) else None
+            if isinstance(lists, dict):
+                self._meta = {
+                    k: dict(v) for k, v in lists.items() if k in CATALOGUE and isinstance(v, dict)
+                }
+        self._notify()
 
     def _due(self, list_id: str, now: datetime) -> bool:
         meta = self._meta.get(list_id, {})
@@ -1217,108 +1357,134 @@ class ThreatLists:
         last = _dt(meta.get("last_attempt"))
         if last is None:
             return True
-        ok = meta.get("last_ok", False)
-        wait = CATALOGUE[list_id].refresh if ok else FAILURE_BACKOFF
+        wait = CATALOGUE[list_id].refresh if meta.get("last_ok") else FAILURE_BACKOFF
         return now - last >= wait
 
+    async def _pace(self) -> None:
+        """At most one outbound request per REQUEST_GAP, across lists, hops and runs."""
+        delay = self._next_request - time.monotonic()
+        if delay > 0:
+            await asyncio.sleep(delay)
+        self._next_request = time.monotonic() + REQUEST_GAP
+
     async def async_refresh(self, now: datetime | None = None) -> None:
-        """Download every selected list that is due (sequentially, one per second)."""
+        """Download every selected list that is due."""
         now = now or dt_util.utcnow()
         async with self._lock:
-            first = True
             for list_id in [k for k in CATALOGUE if k in self.selection]:
-                if not self._due(list_id, now):
-                    continue
-                if not first:
-                    await asyncio.sleep(REQUEST_GAP)
-                first = False
-                await self._refresh_one(list_id, now)
-            await self._save()
+                if self._due(list_id, now) and list_id in self.selection:
+                    await self._refresh_one(list_id, now)
         self._notify()
 
     async def _refresh_one(self, list_id: str, now: datetime) -> None:
         spec = CATALOGUE[list_id]
+        generation = self._generation
         meta = self._meta.setdefault(list_id, {})
         meta["last_attempt"] = _iso(now)
         meta["last_ok"] = False
-        session = async_get_clientsession(self._hass)
+        if spec.keyed:
+            # The blacklist budget is spent when the request leaves: persist the
+            # six-hour floor before sending, so a crash or restart cannot spend more.
+            meta["next_allowed"] = _iso(now + spec.refresh)
+        await self._save()
+        loaded = list_id in self._parsed
         try:
             result = await fetch(
-                session,
+                async_get_clientsession(self._hass),
                 spec,
                 key=self._key,
-                etag=meta.get("etag") if list_id in self._parsed else None,
-                last_modified=meta.get("last_modified") if list_id in self._parsed else None,
+                etag=meta.get("etag") if loaded else None,
+                last_modified=meta.get("last_modified") if loaded else None,
+                pace=self._pace,
             )
         except (FetchError, aiohttp.ClientError, TimeoutError) as err:
-            _LOGGER.warning("HA Firewall: downloading list %s failed (%s)", list_id, type(err).__name__)
+            meta.pop("pending_digest", None)
+            _LOGGER.warning(
+                "HA Firewall: downloading list %s failed (%s)", list_id, type(err).__name__
+            )
+            await self._save()
             return
         if result.status == 304:
-            meta["last_ok"] = True
-            meta["last_success"] = _iso(now)
-            return
-        if result.status == 429:
-            meta["next_allowed"] = _iso(now + timedelta(seconds=result.retry_after or 3600))
+            meta.update(last_ok=True, last_success=_iso(now))
+            meta.pop("pending_digest", None)
+        elif result.status == 429:
+            wait = max(timedelta(seconds=result.retry_after or 3600), FAILURE_BACKOFF)
+            if spec.keyed:
+                wait = max(wait, spec.refresh)
+            meta["next_allowed"] = _iso(now + wait)
             _LOGGER.warning("HA Firewall: list %s rate-limited (HTTP 429)", list_id)
-            return
-        if result.status in (401, 403):
+        elif result.status in (401, 403):  # only the keyed source returns these
             self.key_invalid = True
-            _LOGGER.warning("HA Firewall: list %s refused the API key (HTTP %s)", list_id, result.status)
-            return
+            meta["key_refused"] = _key_mark(self._key)
+            _LOGGER.warning(
+                "HA Firewall: list %s refused the API key (HTTP %s)", list_id, result.status
+            )
+        else:
+            await self._accept(list_id, result, now, generation)
+        await self._save()
+
+    async def _accept(self, list_id: str, result: Fetch, now: datetime, generation: int) -> None:
+        meta = self._meta[list_id]
         assert result.body is not None
-        generation = self._generation
-        text = result.body.decode("utf-8", errors="replace")
-        parsed, reason = await self._hass.async_add_executor_job(
-            _parse_checked, list_id, text, self.ipsum_min_score
+        parsed, reason, share, fingerprint = await self._hass.async_add_executor_job(
+            _prepare, list_id, result.body, self.ipsum_min_score, self._parsed.get(list_id)
         )
         if parsed is None:
+            meta.pop("pending_digest", None)
             _LOGGER.warning("HA Firewall: list %s rejected (%s)", list_id, reason)
             return
-        if change_share(self._parsed.get(list_id), parsed) > MAX_CHANGE_SHARE:
-            fingerprint = digest(parsed)
-            if meta.get("pending_digest") != fingerprint:
-                meta["pending_digest"] = fingerprint
-                _LOGGER.warning("HA Firewall: list %s changed by more than half; waiting for confirmation", list_id)
-                return
+        if share > MAX_CHANGE_SHARE and meta.get("pending_digest") != fingerprint:
+            meta["pending_digest"] = fingerprint
+            _LOGGER.warning(
+                "HA Firewall: list %s changed by more than half; waiting for confirmation",
+                list_id,
+            )
+            return
+        if generation != self._generation or list_id not in self.selection:
+            return  # options changed or entry removed meanwhile: discard, write nothing
         await self._hass.async_add_executor_job(
             _write, self._directory / f"{list_id}.txt", result.body
         )
+        if generation != self._generation:
+            return
         meta.update(
             last_ok=True,
             last_success=_iso(now),
             etag=result.etag,
             last_modified=result.last_modified,
-            pending_digest=None,
             count=parsed.size,
         )
-        meta.pop("next_allowed", None)
-        if generation != self._generation or list_id not in self.selection:
-            return  # deselected or reconfigured meanwhile: discard
+        meta.pop("pending_digest", None)
+        meta.pop("key_refused", None)
+        if not CATALOGUE[list_id].keyed:
+            meta.pop("next_allowed", None)
         self._parsed[list_id] = parsed
-        await self._rebuild()
+        await self._rebuild(generation)
 
     async def _save(self) -> None:
-        if self._store is not None:
+        if self._store is not None and self._generation >= 0:
             await self._store.async_save({"lists": self._meta})
 
     async def async_remove(self) -> None:
-        """Forget everything and delete the raw files and the metadata (entry removal)."""
+        """Forget everything and delete files and metadata (entry removal)."""
+        # Synchronous part first: lookups stop and in-flight work is void at once.
+        self._generation += 1
+        self.selection = frozenset()
+        self.index = EMPTY_INDEX
+        self._parsed.clear()
+        self._key = ""
         async with self._lock:
-            self._generation += 1
-            self._parsed.clear()
             self._meta.clear()
-            self.index = EMPTY_INDEX
-            self.selection = frozenset()
-            self._key = ""
-            await self._hass.async_add_executor_job(_remove_dir, self._directory)
+            await self._hass.async_add_executor_job(remove_dir, self._directory)
             if self._store is not None:
                 await self._store.async_remove()
+            self._generation += 1
 ```
 
 Notes for the implementer:
-- With `aioclient_mock`, `resp.url`, `resp.headers` and `resp.content.iter_chunked` behave as in `geoip.py`'s download tests. If the mocker ignores `allow_redirects`, the manual redirect loop above still works, because the mocker never follows redirects itself.
-- `test_large_change_needs_two_identical_downloads` relies on the second identical download being accepted. Its first refresh attempt sets `last_ok=False`, so the next attempt is due after `FAILURE_BACKOFF` (1 h); the test advances 7 h each time.
-- If `_due` treats the pending-confirmation case as a failure, the confirmation arrives one hour later. That is intended.
+- A refresh that runs while `async_remove` waits for the lock may still call `_save()` once after its request returns. `async_remove` then deletes the store afterwards, so the final state has no store. `test_remove_during_a_stalled_download` checks exactly that.
+- `set_selection` is the only place that changes `selection` outside `async_remove`; `__init__` calls it synchronously from the options listener (Task 4) before scheduling `async_configure` + `async_refresh`.
+- In `test_deselect_takes_effect_at_once_during_a_stalled_download` the stalled side effect needs the event loop to reach the fetch before `set_selection`. If `await asyncio.sleep(0)` is not enough, loop `for _ in range(5): await asyncio.sleep(0)`.
 
 - [ ] **Step 4: Run the full suite** — expected all pass.
 
@@ -1415,6 +1581,8 @@ async def test_other_blocks_carry_source_none(hass, list_env) -> None:
     assert events[0].data["source"] is None
 ```
 
+Also update the existing exact-payload assertions for the blocked event in `tests/test_hook.py` (around line 232, the country-event test: `set(events[0].data) == {...}` and `events[0].data == {...}`, and any similar exact assertion found with `grep -n '"rule": ' tests/test_hook.py tests/test_init.py`) to include `"source"` with value `None`. Every blocked event now carries the key.
+
 In `tests/test_init.py`, add `THREAT_LISTS = "switch.ha_firewall_threat_lists"` next to the other switch constants, add it to any test that enumerates all switches, and add these imports: `from custom_components.ha_firewall.threatlists import STORE_KEY as LISTS_STORE_KEY, ThreatLists`, plus `CONF_THREAT_LISTS, CONF_ABUSEIPDB_KEY, CONF_IPSUM_MIN_SCORE, ISSUE_THREAT_LIST_UNAVAILABLE, ISSUE_THREAT_LIST_STALE, ISSUE_ABUSEIPDB_KEY` from const. Extend the autouse `_no_network` fixture so it also patches `custom_components.ha_firewall.threatlists.ThreatLists.async_refresh` with `AsyncMock(return_value=None)`. Then append:
 
 ```python
@@ -1438,7 +1606,7 @@ async def test_manager_created_and_configured_from_options(hass: HomeAssistant) 
     assert isinstance(rt.threat, ThreatLists)
     assert rt.settings.threat_lists == frozenset({"ipsum"})
     assert rt.settings.ipsum_min_score == 3
-    await hass.async_block_till_done()
+    await hass.async_block_till_done(wait_background_tasks=True)
     assert rt.threat.selection == frozenset({"ipsum"})
     assert rt.threat.ipsum_min_score == 3
 
@@ -1449,12 +1617,15 @@ async def test_options_change_reconfigures_lists(hass: HomeAssistant) -> None:
     hass.config_entries.async_update_entry(
         entry, options={**entry.options, CONF_THREAT_LISTS: ["blocklist_de"]}
     )
-    await hass.async_block_till_done()
+    # The selection changes synchronously in the options listener …
+    assert rt.threat.selection == frozenset({"blocklist_de"})
+    await hass.async_block_till_done(wait_background_tasks=True)
     assert rt.threat.selection == frozenset({"blocklist_de"})
 
 
 async def test_refresh_timer_runs(hass: HomeAssistant) -> None:
     await _setup(hass, **{CONF_THREAT_LISTS: ["ipsum"]})
+    await hass.async_block_till_done(wait_background_tasks=True)
     refresh = ThreatLists.async_refresh  # the autouse AsyncMock
     refresh.reset_mock()
     async_fire_time_changed(hass, dt_util.utcnow() + timedelta(minutes=31))
@@ -1464,6 +1635,7 @@ async def test_refresh_timer_runs(hass: HomeAssistant) -> None:
 
 async def test_threat_list_repairs(hass: HomeAssistant) -> None:
     await _setup(hass, **{CONF_THREAT_LISTS: ["blocklist_de", "abuseipdb"]})
+    await hass.async_block_till_done(wait_background_tasks=True)
     rt = hass.data[DOMAIN]
     lists = rt.threat
     lists._meta["blocklist_de"] = {"last_attempt": dt_util.utcnow().isoformat()}
@@ -1517,7 +1689,7 @@ If `_issue(...).translation_placeholders` is not the attribute name in this HA v
 `switch.py`: after the tripwire switch add `FirewallSwitch(entry, runtime, "threat_lists", "threat_lists", "mdi:shield-search"),`.
 
 `__init__.py`:
-- Imports: `from .threatlists import REFRESH_TICK, ThreatLists, threat_store`; const `CONF_ABUSEIPDB_KEY, ISSUE_ABUSEIPDB_KEY, ISSUE_THREAT_LIST_STALE, ISSUE_THREAT_LIST_UNAVAILABLE`. Add the three issue ids to `_LIFETIME_ISSUES`.
+- Imports: `from .threatlists import REFRESH_TICK, ThreatLists, remove_dir, threat_store`; const `CONF_ABUSEIPDB_KEY, ISSUE_ABUSEIPDB_KEY, ISSUE_THREAT_LIST_STALE, ISSUE_THREAT_LIST_UNAVAILABLE`. Add the three issue ids to `_LIFETIME_ISSUES`.
 - New helpers:
 
 ```python
@@ -1554,9 +1726,15 @@ async def _async_sync_lists(hass: HomeAssistant, refresh: bool = True) -> None:
 ```
 
 - `_create_state`: pass `threat=ThreatLists(hass, directory / "threatlists", threat_store(hass))` to `FirewallRuntime(...)`. Register `rt.threat.async_add_listener(lambda: active(hass) is not None and _update_list_issues(hass, hass.data[DOMAIN]))`, written as a named `@callback` function `_lists_changed` like `_asn_changed`.
-- `_create_state._entry_changed`: after `_apply_asn(hass, state)`, schedule the sync (an options change takes effect without reload):
+- `_create_state._entry_changed`: after `_apply_asn(hass, state)`, apply the new selection **synchronously**, so a deselected list stops blocking at once even while a download holds the manager's lock, then schedule the sync (an options change takes effect without reload):
 
 ```python
+        if state.threat is not None:
+            state.threat.set_selection(
+                state.settings.threat_lists,
+                str(changed.options.get(CONF_ABUSEIPDB_KEY) or ""),
+                state.settings.ipsum_min_score,
+            )
         if (found := active(hass)) is not None:
             found[1].async_create_background_task(
                 hass, _async_sync_lists(hass), "ha_firewall threat lists sync"
@@ -1592,11 +1770,11 @@ async def _async_sync_lists(hass: HomeAssistant, refresh: bool = True) -> None:
     else:
         await threat_store(hass).async_remove()
         await hass.async_add_executor_job(
-            _remove_lists_dir, Path(hass.config.path(GEOIP_DIR, "threatlists"))
+            remove_dir, Path(hass.config.path(GEOIP_DIR, "threatlists"))
         )
 ```
 
-  where `_remove_lists_dir` deletes the files in that directory and the directory itself, if present (same body as `threatlists._remove_dir`; import that helper instead of duplicating it).
+  using `threatlists.remove_dir` (import it) in place of `_remove_lists_dir`.
 
 Strings (`strings.json`, then copy to `translations/en.json`; `nl.json` same keys):
 - `entity.switch.threat_lists.name`: "Threat lists" / nl "Dreigingslijsten".
@@ -1894,12 +2072,57 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task 6: End-to-end threat-list stage
 
 **Files:**
-- Modify: `scripts/e2e/e2e.py`
+- Modify: `scripts/e2e/e2e.py`, `scripts/e2e/client_req.py`
 
 **Interfaces:**
-- Consumes: the options step `threat_lists`, switch `switch.ha_firewall_threat_lists`, raw files `/config/ha_firewall/threatlists/<id>.txt` in the HA container, the e2e helpers (`host`, `client`, `expect`, `wait_for`, `cc`, `SECRETS`, `LOG`, `access`, `nl_access`).
+- Consumes: the options step `threat_lists`, switches `switch.ha_firewall_threat_lists` and `switch.ha_firewall_country_filter`, raw files `/config/ha_firewall/threatlists/<id>.txt` in the HA container, and the e2e helpers (`host`, `client`, `expect`, `wait_for`, `red`, `SECRETS`, `LOG`, `access`, `nl_access`).
+- Produces:
+  - `sh(*args, check=True, stdin=None)`. A failure raises `RuntimeError(f"command failed (exit {code}): {red(stderr)[:500]}")`, never with the argument tuple.
+  - `host(..., secret_body=False)`. With `secret_body=True` the request body travels over **stdin**, not argv.
+  - `client_req.py` reads the body from stdin when the body argument is `-`.
 
-- [ ] **Step 1: Add the stage** directly after the tripwire/jail stage (before `# --- log hygiene ---`). At the top of the file, add `import ipaddress` if missing, and read the optional key without printing it:
+- [ ] **Step 1: Make credentials stay out of argv, exceptions and truncated output.**
+
+In `scripts/e2e/client_req.py`, after the argument line add:
+
+```python
+if body == "-":
+    body = sys.stdin.read()
+```
+
+In `scripts/e2e/e2e.py`:
+
+```python
+def sh(*args, check=True, stdin=None):
+    r = subprocess.run(args, capture_output=True, text=True, input=stdin)
+    if check and r.returncode:
+        # Never include the argument tuple (it can carry tokens) or unredacted stderr.
+        raise RuntimeError(f"command failed (exit {r.returncode}): {red(r.stderr)[:500]}")
+    return r.stdout
+
+
+def host(method, path, kind="", body="", bearer="", secret_body=False):
+    # "local" requests: from the client container WITHOUT X-Forwarded-For (peer 10.231.77.20 is private => local)
+    if kind == "json":
+        b = json.dumps(body)
+    elif kind == "form":
+        b = urllib.parse.urlencode(body)
+    else:
+        b = ""
+    if secret_body:
+        out = sh("docker", "exec", "-i", "hafw-e2e-client", "python", "/e2e/client_req.py",
+                 method, INNER + path, kind, "-", "", bearer, stdin=b)
+    else:
+        out = sh("docker", "exec", "hafw-e2e-client", "python", "/e2e/client_req.py",
+                 method, INNER + path, kind, b, "", bearer)
+    res = json.loads(out)
+    LOG.append(red(f"local(10.231.77.20, no XFF) {method} {path} -> {res['status']}"))
+    return res
+```
+
+(`bearer` tokens already pass through argv in the existing script. That is unchanged, but the new `sh` error no longer prints them.)
+
+Right after `SECRETS = set()` add:
 
 ```python
 ABUSE_KEY = os.environ.get("HAFW_E2E_ABUSEIPDB_KEY", "").strip()
@@ -1907,35 +2130,37 @@ if ABUSE_KEY:
     SECRETS.add(ABUSE_KEY)
 ```
 
-(Place it right after `SECRETS` is defined.) The stage:
+and add `import ipaddress` to the imports if it is missing. In `expect`, redaction already happens before truncation (`red(str(detail))[:300]`). Keep it that way, and pass response bodies to `expect` untruncated (no `[:N]` before `red`).
+
+- [ ] **Step 2: Add the stage** directly after the tripwire/jail stage (before `# --- log hygiene ---`):
 
 ```python
-    # --- threat lists (real downloads from the HA container) ---
-    wanted = ["blocklist_de", "ipsum"] + (["abuseipdb"] if ABUSE_KEY else [])
+    # --- threat lists (real downloads from the HA container, one source at a time) ---
+    sources = ["blocklist_de", "ipsum"] + (["abuseipdb"] if ABUSE_KEY else [])
     if not ABUSE_KEY:
         LOG.append("HAFW_E2E_ABUSEIPDB_KEY not set: AbuseIPDB stage skipped")
     entry_id = json.loads(host("GET", "/api/config/config_entries/entry?domain=ha_firewall", bearer=access)["body"])[0]["entry_id"]
-    r = host("POST", "/api/config/config_entries/options/flow", "json", {"handler": entry_id}, bearer=access)
-    fid = json.loads(r["body"])["flow_id"]
-    r = host("POST", f"/api/config/config_entries/options/flow/{fid}", "json", {"next_step_id": "threat_lists"}, bearer=access)
-    expect("threat lists step shown", json.loads(r["body"]).get("step_id") == "threat_lists", r["body"][:200])
-    body = {"threat_lists": wanted, "ipsum_min_score": 2}
-    if ABUSE_KEY:
-        body["abuseipdb_key"] = ABUSE_KEY
-    r = host("POST", f"/api/config/config_entries/options/flow/{fid}", "json", body, bearer=access)
-    expect("threat lists saved (key accepted when given)", json.loads(r["body"]).get("type") == "create_entry", red(r["body"][:300]))
+
+    def select(ids, with_key=False):
+        r = host("POST", "/api/config/config_entries/options/flow", "json", {"handler": entry_id}, bearer=access)
+        fid = json.loads(r["body"])["flow_id"]
+        r = host("POST", f"/api/config/config_entries/options/flow/{fid}", "json", {"next_step_id": "threat_lists"}, bearer=access)
+        if json.loads(r["body"]).get("step_id") != "threat_lists":
+            return r
+        payload = {"threat_lists": ids, "ipsum_min_score": 2}
+        if with_key:
+            payload["abuseipdb_key"] = ABUSE_KEY
+        return host("POST", f"/api/config/config_entries/options/flow/{fid}", "json", payload,
+                    bearer=access, secret_body=with_key)
 
     def list_file(list_id):
-        p = subprocess.run(["docker", "exec", "hafw-e2e-ha", "cat", f"/config/ha_firewall/threatlists/{list_id}.txt"], capture_output=True, text=True)
+        p = subprocess.run(["docker", "exec", "hafw-e2e-ha", "cat", f"/config/ha_firewall/threatlists/{list_id}.txt"],
+                           capture_output=True, text=True)
         return p.stdout if p.returncode == 0 else ""
 
-    for list_id in wanted:
-        ok = wait_for(lambda: len(list_file(list_id).splitlines()) >= 1000, timeout=180, step=5)
-        expect(f"{list_id}: downloaded and stored (>=1000 lines)", ok)
-
-    def pick(list_id):
-        """A global IPv4 address on the list that the country filter allows (NL), else any."""
-        candidates = []
+    def listed_v4(list_id):
+        """Global IPv4 addresses on the list as stored (IPsum: score >= 2)."""
+        out = []
         for line in list_file(list_id).splitlines():
             parts = line.split()
             if not parts or parts[0].startswith("#"):
@@ -1947,29 +2172,40 @@ if ABUSE_KEY:
             except ValueError:
                 continue
             if ip.version == 4 and ip.is_global:
-                if cc(str(ip)) == "NL":
-                    return str(ip)
-                candidates.append(str(ip))
-        return candidates[0] if candidates else None
+                out.append(str(ip))
+        return out
 
-    for list_id in wanted:
-        ip = pick(list_id)
-        expect(f"{list_id}: found a listed address", ip is not None)
+    probe = {}
+    for list_id in sources:
+        r = select([list_id], with_key=(list_id == "abuseipdb"))
+        expect(f"{list_id}: selected alone (options saved)", json.loads(r["body"]).get("type") == "create_entry", r["body"])
+        ok = wait_for(lambda: len(listed_v4(list_id)) >= 500, timeout=180, step=5)
+        expect(f"{list_id}: downloaded and stored", ok)
+        others = set().union(*(set(listed_v4(o)) for o in sources if o != list_id and list_file(o)))
+        candidates = [ip for ip in listed_v4(list_id) if ip not in others]
+        ip = candidates[0] if candidates else None
+        expect(f"{list_id}: found an address only on this list", ip is not None)
         if ip is None:
             continue
+        probe[list_id] = ip
         r = client("GET", "/api/", xff=ip, bearer=nl_access)
-        expect(f"{list_id}: listed address blocked (403)", r["status"] == 403, r)
+        expect(f"{list_id}: listed address blocked (403, generic)", r["status"] == 403 and "Access denied." in r["body"], r)
         time.sleep(11)
         st = json.loads(host("GET", "/api/states/sensor.ha_firewall_blocked_today", bearer=access)["body"])
         expect(f"{list_id}: blocked by rule threat_list", st.get("attributes", {}).get("last_rule") == "threat_list", st.get("attributes"))
 
-    r = host("POST", "/api/services/switch/turn_off", "json", {"entity_id": "switch.ha_firewall_threat_lists"}, bearer=access)
-    expect("threat lists switched off", r["status"] == 200, r)
-    nl_listed = next((ip for ip in (pick(l) for l in wanted) if ip and cc(ip) == "NL"), None)
-    if nl_listed:
-        r = client("GET", "/api/", xff=nl_listed, bearer=nl_access)
-        expect("lists off: NL listed address allowed again", r["status"] == 200, r)
-    host("POST", "/api/services/switch/turn_on", "json", {"entity_id": "switch.ha_firewall_threat_lists"}, bearer=access)
+    # Switch-off check isolated from the country filter: both off, then the probe must pass.
+    if probe:
+        last_id, ip = list(probe.items())[-1]
+        host("POST", "/api/services/switch/turn_off", "json", {"entity_id": "switch.ha_firewall_country_filter"}, bearer=access)
+        r = client("GET", "/api/", xff=ip, bearer=nl_access)
+        expect(f"{last_id}: still blocked with the country filter off (list row)", r["status"] == 403, r)
+        host("POST", "/api/services/switch/turn_off", "json", {"entity_id": "switch.ha_firewall_threat_lists"}, bearer=access)
+        r = client("GET", "/api/", xff=ip, bearer=nl_access)
+        expect("threat lists off: listed address allowed", r["status"] == 200, r)
+        host("POST", "/api/services/switch/turn_on", "json", {"entity_id": "switch.ha_firewall_threat_lists"}, bearer=access)
+        host("POST", "/api/services/switch/turn_on", "json", {"entity_id": "switch.ha_firewall_country_filter"}, bearer=access)
+    select([])  # deselect: nothing more is downloaded
 ```
 
 In the log-hygiene section, add:
@@ -1977,22 +2213,24 @@ In the log-hygiene section, add:
 ```python
     if ABUSE_KEY:
         expect("HA log contains no AbuseIPDB key", ABUSE_KEY not in full, "")
+        expect("e2e request log contains no AbuseIPDB key", all(ABUSE_KEY not in line for line in LOG), "")
 ```
 
-The `red()` helper already redacts everything in `SECRETS`. Check that every place that prints request bodies or results goes through `red()` or `LOG` with redaction.
+- [ ] **Step 3: Validate without Docker.**
+  - `.venv/bin/python -m py_compile scripts/e2e/e2e.py scripts/e2e/client_req.py`
+  - A sentinel check of the failure path: `cd /tmp && /workspace/ha-firewall/.venv/bin/python -I -c "import importlib.util,sys; s=importlib.util.spec_from_file_location('e2e','/workspace/ha-firewall/scripts/e2e/e2e.py'); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); m.SECRETS.add('SENTINEL-KEY'); \ntry:\n m.sh('sh','-c','echo SENTINEL-KEY >&2; exit 3', 'SENTINEL-KEY')\nexcept RuntimeError as e:\n assert 'SENTINEL-KEY' not in str(e), e; print('ok', e)"`. If the module runs `main()` on import, guard it under `if __name__ == "__main__":` (it already is).
+  - Do **not** run the e2e (Docker is the orchestrator's). Run the full pytest suite.
 
-- [ ] **Step 2: Validate syntax**: `.venv/bin/python -m py_compile scripts/e2e/e2e.py`. Do **not** run the e2e (Docker is the orchestrator's). Run the full pytest suite.
-
-- [ ] **Step 3: Commit**
+- [ ] **Step 4: Commit**
 
 ```bash
-git add scripts/e2e/e2e.py
+git add scripts/e2e/e2e.py scripts/e2e/client_req.py
 git commit -m "Exercise threat lists end to end with real downloads
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
 
-The orchestrator runs the e2e afterwards: `HAFW_E2E_ABUSEIPDB_KEY=… HAFW_E2E_DIR=/tmp/… .venv/bin/python scripts/e2e/e2e.py` on 2026.10.4 and 2026.12.0b3. At most two runs with the key per UTC day (AbuseIPDB free plan: 5 blacklist calls/day).
+The orchestrator runs the e2e afterwards on 2026.10.4 and 2026.12.0b3, with `HAFW_E2E_ABUSEIPDB_KEY` read from `~/.config/hafw/abuseipdb.key` (never echoed). At most two keyed runs per UTC day (AbuseIPDB free plan: 5 blacklist calls/day).
 
 ---
 
