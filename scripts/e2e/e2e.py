@@ -455,6 +455,34 @@ def main():
     r = client("GET", "/api/", xff=us_ip2, bearer=access)
     expect("US2 with country filter on again: blocked", r["status"] == 403, r)
 
+    # --- callback exemption and the block-log `via` column (us_ip2: US, not unlocked) ---
+    hook_id = "hafw-e2e-" + secrets.token_hex(8)
+    r = host("POST", "/api/services/switch/turn_on", "json", {"entity_id": "switch.ha_firewall_log_blocked_requests"}, bearer=access)
+    expect("blocked-requests file switched on", r["status"] == 200, r)
+    r = client("POST", f"/api/webhook/{hook_id}", "json", {}, xff=us_ip2)
+    expect("US2: webhook callback passes the country filter (exemption on)", r["status"] == 200, r)
+    r = client("POST", f"/api/webhook/{hook_id}%2Fx", "json", {}, xff=us_ip2)
+    expect("US2: webhook with encoded '/' gets no exemption (403)", r["status"] == 403 and "location" in r["body"], r)
+    r = client("POST", "/auth/login_flow", "json", LOGIN_FLOW, xff=us_ip2)
+    expect("US2: exemption leaves the login lock alone (403)", r["status"] == 403, r)
+    r = host("POST", "/api/services/switch/turn_off", "json", {"entity_id": "switch.ha_firewall_callbacks_bypass_country_filter"}, bearer=access)
+    expect("callback exemption switched off", r["status"] == 200, r)
+    r = client("POST", f"/api/webhook/{hook_id}", "json", {}, xff=us_ip2)
+    expect("US2: webhook blocked by country with the exemption off (403)", r["status"] == 403, r)
+    host("POST", "/api/services/switch/turn_on", "json", {"entity_id": "switch.ha_firewall_callbacks_bypass_country_filter"}, bearer=access)
+    want = f" country direct {us_ip2} US POST /api/webhook/{hook_id}"
+
+    def block_log_lines():
+        return sh("docker", "exec", "hafw-e2e-ha", "cat", "/config/ha_firewall/blocked.log", check=False).splitlines()
+
+    ok = wait_for(lambda: any(line.endswith(want) for line in block_log_lines()), timeout=20, step=1)
+    lines = block_log_lines()
+    expect("block log: country block with via column `direct`", ok, red("\n".join(lines[-5:])))
+    # Two plain webhook calls were made (exempted, then with the exemption off): one line.
+    expect("block log: the exempted webhook call left no line",
+           sum(line.endswith(want) for line in lines) == 1, red("\n".join(lines[-5:])))
+    host("POST", "/api/services/switch/turn_off", "json", {"entity_id": "switch.ha_firewall_log_blocked_requests"}, bearer=access)
+
     # --- tripwire and jail (nl_ip: global, allowed country) ---
     r = host("POST", "/api/services/switch/turn_on", "json", {"entity_id": "switch.ha_firewall_tripwire"}, bearer=access)
     expect("tripwire switched on", r["status"] == 200, r)

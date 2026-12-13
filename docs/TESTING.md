@@ -103,6 +103,7 @@ checks 62 behaviours (34 base checks, 9 jail checks and 19 threat-list checks):
 - unlock: form served, valid code unlocks, replay → 403, wrong id → 404, unlocked
   client can use the API and the login flow;
 - switch: country filter off → US allowed (login lock still blocks), on → blocked;
+- callback stage (8 checks): with the blocked-requests file on, a US `POST /api/webhook/<id>` passes the country filter, the same path with an encoded `/` (`%2F`) and the login flow stay 403, with the callback switch off the webhook is 403, and `blocked.log` has exactly one `country direct <ip> US POST /api/webhook/<id>` line (the `via` column);
 - sensor counts blocks; HA log contains no unlock id or TOTP secret;
 - jail stage: tripwire switch on, a single hit passes as 403 without jailing, the second hit jails an allowed-country global address, the API then answers the generic 403, `jail_list` shows the entry (category), `jail_release` frees it;
 - threat-list stage (19 checks): one source at a time with real downloads, a listed address answered with the generic 403, deselecting or switching off stops blocking; the AbuseIPDB part needs a real key in `HAFW_E2E_ABUSEIPDB_KEY` (sent to the container over stdin and redacted from all output; never on a command line).
@@ -128,6 +129,12 @@ With the front-door stage the same `e2e.py` run is 83 checks: the 62 above plus
 21 front-door checks. On 2026-12-13 that run was 83/83 on 2026.10.4 and on
 2026.12.0b3. `e2e.py --frontdoor-proto` was 28/28 on both images.
 `tests/test_frontdoor_contract.py` passed on `.venv` and on `.venv-2026.12b`.
+
+After merging the callback exemption and the jail branch onto `main` (2026-12-13) the
+run is 91 checks with an AbuseIPDB key (the 83 above plus 8 callback checks) and 84
+without one (the 7 AbuseIPDB checks are skipped; the key-dependent total was not re-run). Without a
+key: 84/84 on 2026.12.0b3 and on 2026.10.4 (2026.10.4 also 76/76 before the callback
+stage was added).
 
 Requirements and notes:
 
