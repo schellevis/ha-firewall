@@ -9,6 +9,7 @@ from ipaddress import ip_address
 import json
 import logging
 from pathlib import Path
+import threading
 import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -55,6 +56,7 @@ from snitun.client.connector import TransportConnector
 
 from custom_components import ha_firewall as module
 from custom_components.ha_firewall import build_safe_settings, build_settings
+from custom_components.ha_firewall.blocklog import THREAD_NAME
 from custom_components.ha_firewall.const import (
     CONF_ABUSEIPDB_KEY,
     CONF_ALLOWED_ASNS,
@@ -2110,7 +2112,16 @@ async def test_block_log_start_failure_keeps_the_firewall(
     hass: HomeAssistant, hass_client_no_auth
 ) -> None:
     """A writer that cannot start must not stop the hook from being installed."""
-    with patch("threading.Thread.start", side_effect=RuntimeError("no threads")):
+    real_start = threading.Thread.start
+
+    def start(thread: threading.Thread) -> None:
+        # Only the block-log writer fails; Home Assistant's own threads (http
+        # setup when this test runs first) must still start.
+        if thread.name == THREAD_NAME:
+            raise RuntimeError("no threads")
+        real_start(thread)
+
+    with patch.object(threading.Thread, "start", start):
         await _setup(hass, **{CONF_LOG_BLOCKED: True})
     _fake_geoip(hass)
     rt = hass.data[DOMAIN]
