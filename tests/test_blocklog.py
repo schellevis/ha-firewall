@@ -70,15 +70,15 @@ async def test_format_line(hass: HomeAssistant) -> None:
     await hass.config.async_set_time_zone("Europe/Amsterdam")
     now = datetime(2026, 12, 1, 11, 0, 5, 999, tzinfo=UTC)
     assert (
-        format_line(now, "country", FOREIGN, "US", "GET", "/a b")
-        == f"2026-12-01T12:00:05+01:00 country {FOREIGN} US GET /a b"
+        format_line(now, "country", "direct", FOREIGN, "US", "GET", "/a b")
+        == f"2026-12-01T12:00:05+01:00 country direct {FOREIGN} US GET /a b"
     )
-    assert format_line(now, "login", "unknown", None, None, None).endswith(
-        " login unknown - - -"
+    assert format_line(now, "login", "remote_ui", "unknown", None, None, None).endswith(
+        " login remote_ui unknown - - -"
     )
     # A space in an earlier field cannot shift the columns.
-    assert format_line(now, "country", "fe80::1%a b", "US", "GET", "/x").endswith(
-        " country fe80::1%a_b US GET /x"
+    assert format_line(now, "country", "direct", "fe80::1%a b", "US", "GET", "/x").endswith(
+        " country direct fe80::1%a_b US GET /x"
     )
 
 
@@ -306,9 +306,9 @@ async def test_hook_logs_every_block_only_when_opted_in(
         return
     lines = path.read_text(encoding="utf-8").splitlines()
     assert len(lines) == 4
-    assert all(line.endswith(f" country {FOREIGN} US GET /api/hafw_test") for line in lines[:3])
+    assert all(line.endswith(f" country direct {FOREIGN} US GET /api/hafw_test") for line in lines[:3])
     # No query string, and control characters cannot forge a line.
-    assert lines[3].endswith(f" login {FOREIGN} - GET /auth/login_flow/x\\x0b2026\\u2028fake")
+    assert lines[3].endswith(f" login direct {FOREIGN} - GET /auth/login_flow/x\\x0b2026\\u2028fake")
     assert "secret" not in "".join(lines)
 
 
@@ -346,12 +346,12 @@ async def test_scoped_ipv6_address_is_sanitized(
     lines = path.read_text(encoding="utf-8").splitlines()
     assert len(lines) == 1
     fields = lines[0].split(" ")
-    assert len(fields) == 6
-    assert fields[1] == "login"
-    assert fields[2].startswith("2001:db8::1%a_b\\u2028xxx")
-    assert fields[2].endswith("...")
-    assert len(fields[2]) <= 67
-    assert fields[3:] == ["-", "GET", "/auth/providers"]
+    assert len(fields) == 7
+    assert fields[1:3] == ["login", "direct"]
+    assert fields[3].startswith("2001:db8::1%a_b\\u2028xxx")
+    assert fields[3].endswith("...")
+    assert len(fields[3]) <= 67
+    assert fields[4:] == ["-", "GET", "/auth/providers"]
     assert len(events) == 1
     assert "\u2028" not in events[0].data["ip"]
     assert len(events[0].data["ip"]) <= 67

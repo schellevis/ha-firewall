@@ -136,8 +136,10 @@ First match wins (`rules.decide`, plus row 1 in the middleware):
 4. Method filter on and the method is not one of GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS → 405 (`Rule.METHOD`), with `Allow` listing those seven methods in that order. The comparison is case-sensitive. Home Assistant's C parser delivers only llhttp's upper-case methods; the pure-Python parser upper-cases. A lower-case method passed straight to `decide` is refused.
 5. IP has an unexpired unlock grant → allow.
 6. Login lock on and login path → 403.
-7. Country filter on, database loaded, country not allowed or unknown → 403, unless the client is identified and its AS number (ASN database loaded) is on the AS allowlist → allow.
+7. Country filter on, database loaded, and not (callback exemption on and the path is a callback route, see below), country not allowed or unknown → 403, unless the client is identified and its AS number (ASN database loaded) is on the AS allowlist → allow.
 8. Otherwise allow.
+
+**Callback exemption (row 7).** `rules.is_callback_path` matches the exact paths in `const.CALLBACK_PATHS_EXACT`, the prefixes in `CALLBACK_PATH_PREFIXES` followed by exactly one non-empty segment that is not `.` or `..` (aiohttp's `{webhook_id}` placeholder also matches one segment), and `TELEGRAM_CALLBACK_PREFIX` followed by a canonical positive decimal bot id (Telegram registers `/api/telegram_webhooks_<bot id>`; the bare `/api/telegram_webhooks` is never requested). These routes authenticate the caller themselves, and a sender (Telegram, Alexa, Google, a webhook source) cannot be expected to come from an allowed country. The middleware passes `callback_exemption=rt.callback_exemption and not _encoded_separator(request)`: aiohttp routes on the still-encoded path while `request.path` is decoded, so a raw path containing `%2f`, `%5c` or `%2e` never gets the exemption. Only row 7 is affected: the method filter, unlock grants, trusted rows and the login lock are unchanged (no callback route is a login path). Not exempted: `/auth/token` (authenticates with user credentials and is a brute-force target), and Meraki, Foursquare and DoorBird callbacks (not core machine-to-machine routes of the verified set; use an AS allowlist entry for their network).
 
 **Method filter, verified on HA 2026.11.3 / aiohttp 3.14.5.** Every `HomeAssistantView` registers only GET, POST, DELETE, PUT, PATCH, HEAD and OPTIONS (`helpers/http.py` around the method tuple), including ingress (`components/hassio/ingress.py`). The only `*` route in core is the separate HTTP→HTTPS redirect application (`components/http/server.py`). aiohttp resolves the route before middlewares run, so for any other method its 405 or 404 handler is already selected. The firewall is the innermost middleware: it replaces that response with its own and records the block. Home Assistant's auth middleware is outer and has already run. The C parser rejects method tokens outside llhttp's table (for example `TRACK`, `FOO`, and lower-case names) with 400 before any middleware, so those requests are never seen here. The filter's value is the block log, the sensor and the events, plus coverage of a custom integration that registers a `*` route. There is no ingress exemption: ingress itself only registers the seven methods.
 
@@ -415,12 +417,38 @@ disk is used until the next monthly download replaces it. While the list is non-
 and the ASN database is not loaded, a `asn_database_unavailable` Repairs issue is
 active (fail-closed: the allowlist then exempts nobody).
 
+**Repairs grace**: `geoip_unavailable` and `asn_database_unavailable` appear only once
+`GeoIPDatabase.update_attempted` is true: the flag is set in a `finally` of
+`_run_update` after a download attempt has completed (successful, failed or raised),
+only if `close()` did not run meanwhile (stale generation), and `_notify()` then makes
+the listeners re-evaluate. `close()` resets the flag, so a restart or lifetime end
+starts the grace over; the daily update does not. There is no wall-clock bound (an
+attempt may try two candidate months). This stops the issues flashing on a first
+install, where the first download is still running when setup finishes.
+
 Supply-chain trust (review #22): the checks are structural only. DB-IP publishes no
 checksum or signature for either Lite file and the download uses normal HTTPS CA
 validation (no pinning), so country and AS classification depend on DB-IP and the TLS
 path.
 
 ## Version pitfalls (HA 2026.10.4)
+
+**Compatibility check** (`compat.py`): the private `http.ban` symbols
+(`KEY_BAN_MANAGER`, `KEY_FAILED_LOGIN_ATTEMPTS`, `KEY_LOGIN_THRESHOLD`) are imported
+only there, each resolved independently with `getattr` behind an `ImportError`
+fallback, so a rename in Home Assistant can never stop the integration (and its hook)
+from loading. Consumers use module-qualified access (`compat.KEY_...`) so a patched
+value reaches every use site. A `None` key means "renamed or removed" and is distinct
+from "IP ban disabled" (keys resolved, ban manager not in the app). Setup calls
+`missing_surfaces(hass)` before its first `await` and raises the `compat_changed`
+Repairs issue (the names go in the `{surfaces}` placeholder); the check never raises
+(an unexpected exception reports that surface as missing). Degradation: native ban
+accounting is skipped (logged once per process) when `native_accounting_ok(app)` is
+false; when `aiohttp.web.BaseRequest.ATTRS` no longer lists `_client_max_size` the
+unlock POST accepts only an identity-encoded body with a known `Content-Length` within
+the limit and answers 413 otherwise, before any code evaluation or accounting (aiohttp
+decompresses bodies, so the length alone would not bound the decoded form). The
+threshold comparison in setup never raises on a malformed value.
 
 - Flow schemas use `probatio`, not `voluptuous`.
 - `hass.async_add_executor_job(target, *args)` accepts **no keyword arguments** —
@@ -498,6 +526,14 @@ path.
   `ipaddress` and HA's forwarded middleware keep verbatim. The unlock path can
   never appear: `decide` allows it (row 3) before the method rule (row 4) and
   before every other refusing rule.
+- **Remote UI column (display only).** The line is
+  `<stamp> <rule> <via> <ip> <country> <method> <path>`; `via` is `remote_ui`
+  or `direct`, from `hook.is_remote_ui_request()`, which reads hass-nabucasa's
+  `is_cloud_request` ContextVar (set by HA's forwarded middleware when the
+  request comes through Remote UI). It lives in `hook.py`, not `rules.py`. The
+  event carries the same `via` field and Check my connection shows it. No
+  decision, trust, unlock or rate-limit key depends on it. The extra column
+  changed the file format; consumers of older files must account for it.
 
 ## Secrets at rest
 

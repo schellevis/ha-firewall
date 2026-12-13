@@ -19,14 +19,19 @@ from homeassistant.util.network import is_local
 
 from .const import (
     ALLOWED_METHODS,
+    CALLBACK_PATH_PREFIXES,
+    CALLBACK_PATHS_EXACT,
     LOGIN_PATH_PREFIXES,
     LOGIN_PATHS_EXACT,
     MAX_ASN,
     MAX_UNLOCK_MINUTES,
     MIN_ASN,
     MIN_UNLOCK_MINUTES,
+    TELEGRAM_CALLBACK_PREFIX,
     UNLOCK_PATH_PREFIX,
 )
+
+_TELEGRAM_ID = re.compile(r"[1-9][0-9]*")
 
 type IPAddress = IPv4Address | IPv6Address
 type IPNetwork = IPv4Network | IPv6Network
@@ -213,6 +218,23 @@ def is_unlock_path(path: str) -> bool:
     return path.startswith(UNLOCK_PATH_PREFIX)
 
 
+def is_callback_path(path: str) -> bool:
+    """Return True if the path is a known machine-to-machine callback route.
+
+    Prefix routes match one non-empty path segment only (as the aiohttp
+    ``{webhook_id}`` placeholder does); Telegram's remainder is a bot id.
+    """
+    if path in CALLBACK_PATHS_EXACT:
+        return True
+    for prefix in CALLBACK_PATH_PREFIXES:
+        if path.startswith(prefix):
+            rest = path[len(prefix) :]
+            return rest != "" and "/" not in rest and rest not in (".", "..")
+    if path.startswith(TELEGRAM_CALLBACK_PREFIX):
+        return _TELEGRAM_ID.fullmatch(path[len(TELEGRAM_CALLBACK_PREFIX) :]) is not None
+    return False
+
+
 def decide(
     *,
     remote: str | None,
@@ -228,6 +250,7 @@ def decide(
     allowed_asns: frozenset[int] = frozenset(),
     method: str = "GET",
     method_filter: bool = False,
+    callback_exemption: bool = False,
 ) -> Decision:
     """Decide whether a request is allowed (rows 2-8 of the decision order).
 
@@ -245,7 +268,11 @@ def decide(
         return Decision(True)
     if login_lock and is_login_path(path):
         return Decision(False, Rule.LOGIN)
-    if country_filter and lookup_country is not None:
+    if (
+        country_filter
+        and lookup_country is not None
+        and not (callback_exemption and is_callback_path(path))
+    ):
         country = lookup_country(ip) if ip is not None else None
         country = country.upper() if country else None
         if country is None or country not in allowed_countries:

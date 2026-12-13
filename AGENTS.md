@@ -7,26 +7,30 @@ Instructions for automated agents and contributors working in this repository.
 A Home Assistant custom integration, domain `ha_firewall`, that filters HTTP
 requests to Home Assistant's own aiohttp web server: a login lock (login flow
 reachable only from local/trusted/unlocked IPs), a country filter, emergency
-TOTP unlock via a secret URL, four switches (login lock, country filter,
-method filter, blocked-requests file) and a blocked-requests sensor. See
+TOTP unlock via a secret URL, five switches (login lock, country filter,
+method filter, callback exemption, blocked-requests file) and a
+blocked-requests sensor. See
 `README.md` for user-facing behaviour, the trust boundary and limitations.
 
 ## Repository layout
 
 - `custom_components/ha_firewall/` — the integration.
   - `const.py` — shared constants (domain, config keys, defaults, login/unlock paths, limits, GeoIP and ASN URLs/paths, the `HOSTING_ASNS` advisory table, event and issue ids, `ALLOWED_METHODS` and the `ALLOW_HEADER` sent with a method-filter 405). Module-private tuning constants live in their module (e.g. `geoip.py` size limits and sentinels, `unlock.py` TOTP step and tracking caps).
-  - `rules.py` — pure, I/O-free decision logic (`decide`, `parse_ip`, `parse_networks`, `is_login_path`, `is_unlock_path`). `decide` takes `method` and `method_filter`; the method row is immediately after the unlock path. Its only Home Assistant import is `homeassistant.util.network.is_local`.
+  - `rules.py` — pure, I/O-free decision logic (`decide`, `parse_ip`, `parse_networks`, `is_login_path`, `is_unlock_path`, `is_callback_path`). `decide` takes `method` and `method_filter`; the method row is immediately after the unlock path. `decide` also takes `callback_exemption` (default `False`): it lets the callback routes in `const.CALLBACK_*` skip the country-filter row only. Its only Home Assistant import is `homeassistant.util.network.is_local`.
   - `runtime.py` — the one process-wide `FirewallRuntime` (`active()`, immutable `FirewallSettings`, `BlockStats`). It is created once, never replaced, and `active()` is `None` when no entry is enabled.
-  - `hook.py` — the aiohttp request middleware, its install (`install_hook`) and the middleware-order self-check (`hook_order_ok`); the middleware does no per-request I/O and no executor jobs. It re-imports `forwarded_for` from `unlock.py` (`from .hook import forwarded_for` still resolves).
+  - `hook.py` — the aiohttp request middleware, its install (`install_hook`) and the middleware-order self-check (`hook_order_ok`); the middleware does no per-request I/O and no executor jobs. It passes `callback_exemption` to `decide` (never for raw paths with encoded `/`, `\` or `.`) and tags blocked events and block-log lines with `via` (`remote_ui` or `direct`) from `is_remote_ui_request()`, which is display only. It re-imports `forwarded_for` from `unlock.py` (`from .hook import forwarded_for` still resolves).
+  - `compat.py` — runtime compatibility check (`missing_surfaces`, `native_accounting_ok`, `body_limit_ok`) and the only module that imports the private `http.ban` symbols (`KEY_BAN_MANAGER`, `KEY_FAILED_LOGIN_ATTEMPTS`, `KEY_LOGIN_THRESHOLD`), each resolved independently; other modules use `compat.KEY_*` module-qualified and handle `None`.
   - `unlock.py` — TOTP verification, the unlock view, the grant/limiter/persistence `UnlockManager`, the HA native ban-accounting adapter `async_count_native_failure`, and `forwarded_for` (defined here so this module does not import `hook.py`).
   - `blocklog.py` — the opt-in blocked-requests log file (`BlockLog`): bounded queue filled by the middleware, rotating file written by a daemon thread.
-  - `geoip.py` — DB-IP Lite MMDB download, validation, atomic swap and cached lookup for the country and ASN databases (`DatabaseKind`). `lookup` returns `None` instead of raising on a corrupt record (`InvalidDatabaseError`, `RecursionError`) and when a country code is not two ASCII letters. A download is rejected when the final URL scheme is not `https`; an http intermediate redirect hop followed by an https final hop is not detected.
+  - `geoip.py` — DB-IP Lite MMDB download, validation, atomic swap and cached lookup for the country and ASN databases (`DatabaseKind`); `update_attempted` is true once a download attempt completed since the last `close()` (the GeoIP/ASN Repairs issues wait for it). `lookup` returns `None` instead of raising on a corrupt record (`InvalidDatabaseError`, `RecursionError`) and when a country code is not two ASCII letters. A download is rejected when the final URL scheme is not `https`; an http intermediate redirect hop followed by an https final hop is not detected.
   - `config_flow.py` — config + options flows (settings and TOTP enrollment/reset).
-  - `switch.py`, `sensor.py` — the four switches (`BlockLogSwitch` also starts/stops the block log writer) and the blocked-today sensor.
+  - `switch.py`, `sensor.py` — the five switches (`BlockLogSwitch` also starts/stops the block log writer) and the blocked-today sensor.
   - `__init__.py` — integration setup/unload/remove wiring.
   - `strings.json`, `translations/en.json`, `translations/nl.json` — UI strings.
   - `manifest.json` — integration manifest (`single_config_entry: true`, `config_flow: true`). `dependencies` is `http` only; there is no `after_dependencies` (setup does not wait for `cloud`).
 - `hacs.json` — HACS metadata (min Home Assistant `2026.10.0`).
+- `.github/workflows/validate.yaml` — CI: hassfest, HACS validation and the pytest suite (same commands as below).
+- `CHANGELOG.md` — user-visible changes; note format changes (for example the block-log columns) there.
 - `docs/DESIGN.md` — design decisions, verified upstream facts and pitfalls. **Read it before changing `hook.py`, `unlock.py`, `__init__.py`, or `geoip.py`.**
 - `docs/TESTING.md` — test overview, test-harness pitfalls, end-to-end test.
 - `scripts/e2e/` — end-to-end test against a real Home Assistant 2026.10.4 container (needs Docker).
@@ -57,6 +61,10 @@ PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest -p no:cacheprovider -q
 `tests/conftest.py` overrides the `hass_config_dir` fixture to a per-test
 temporary directory, so Home Assistant writes (`.storage/*`, `ip_bans.yaml`,
 `ha_firewall/*`) never land inside the package's `testing_config` under `.venv`.
+Tests must not depend on the wall clock: `tests/test_hook.py::test_event_throttling`
+patches the hook clock to a fixed local-midday base so the daily counter cannot
+roll over mid-test. Join the thread that `BlockLog.stop()` returns before
+reading the log file (see `docs/TESTING.md` "Test-harness pitfalls").
 Do not add network access to tests: the GeoIP download is exercised via the
 `aioclient_mock` fixture (patch `GeoIPDatabase.async_update` with an
 `AsyncMock(return_value=False)` in integration tests).

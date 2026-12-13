@@ -271,6 +271,8 @@ class FirewallRuntime:
     login_lock: bool = True
     country_filter: bool = True
     method_filter: bool = True
+    # Known callback routes bypass the country filter (and only that filter).
+    callback_exemption: bool = True
     # Opt-in (switch): write every blocked request to the block log file.
     log_blocked: bool = False
     stats: BlockStats = field(default_factory=BlockStats)
@@ -296,6 +298,7 @@ class FirewallRuntime:
         self.login_lock = True
         self.country_filter = True
         self.method_filter = True
+        self.callback_exemption = True
         self.log_blocked = False
 
 
