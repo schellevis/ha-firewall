@@ -84,6 +84,9 @@
       "method_filter": {
         "name": "Methodefilter"
       },
+      "tripwire": {
+        "name": "Struikeldraad"
+      },
       "log_blocked": {
         "name": "Geblokkeerde verzoeken loggen"
       }

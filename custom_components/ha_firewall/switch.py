@@ -32,6 +32,9 @@ async def async_setup_entry(
             FirewallSwitch(
                 entry, runtime, "method_filter", "method_filter", "mdi:filter-remove"
             ),
+            FirewallSwitch(
+                entry, runtime, "tripwire", "tripwire", "mdi:alarm-light-outline"
+            ),
             BlockLogSwitch(
                 entry, runtime, "log_blocked", "log_blocked", "mdi:text-box-outline"
             ),

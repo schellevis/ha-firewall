@@ -201,8 +201,10 @@ class UnlockManager:
         enrolled_counter: int,
         minutes_getter: Callable[[], int],
         country_getter: Callable[[IPAddress], str | None],
+        on_unlock: Callable[[IPAddress], None] | None = None,
     ) -> None:
         """Initialize the manager."""
+        self._on_unlock = on_unlock
         self._hass = hass
         self._unlock_id = unlock_id
         self._secret = totp_secret
@@ -428,6 +430,11 @@ class UnlockManager:
             self._purge_grants()
             self._grants[ip] = expiry
             self._deadlines[ip] = time.monotonic() + duration.total_seconds()
+            if self._on_unlock is not None:
+                try:
+                    self._on_unlock(ip)
+                except Exception:  # noqa: BLE001 - the grant stands
+                    _LOGGER.exception("HA Firewall: could not release an unlocked client")
             # The grant is committed: a failing notification must not turn it
             # into an error response.
             try:

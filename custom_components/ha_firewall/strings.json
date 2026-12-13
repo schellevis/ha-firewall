@@ -84,6 +84,9 @@
       "method_filter": {
         "name": "Method filter"
       },
+      "tripwire": {
+        "name": "Tripwire"
+      },
       "log_blocked": {
         "name": "Log blocked requests"
       }

@@ -22,6 +22,7 @@ from homeassistant.config_entries import (
 )
 from homeassistant.const import (
     EVENT_HOMEASSISTANT_CLOSE,
+    EVENT_HOMEASSISTANT_FINAL_WRITE,
     EVENT_HOMEASSISTANT_STOP,
     STATE_OFF,
     STATE_ON,
@@ -68,6 +69,7 @@ from custom_components.ha_firewall.const import (
     ISSUE_THRESHOLD,
 )
 from custom_components.ha_firewall.geoip import ASN, COUNTRY, GeoIPDatabase
+from custom_components.ha_firewall.jail import STORE_KEY
 from custom_components.ha_firewall.runtime import active
 from custom_components.ha_firewall.unlock import (
     RECORD_FILE,
@@ -91,6 +93,7 @@ LOGIN_LOCK = "switch.ha_firewall_login_lock"
 COUNTRY_FILTER = "switch.ha_firewall_country_filter"
 METHOD_FILTER = "switch.ha_firewall_method_filter"
 LOG_BLOCKED = "switch.ha_firewall_log_blocked_requests"
+TRIPWIRE = "switch.ha_firewall_tripwire"
 BLOCKED = "sensor.ha_firewall_blocked_today"
 # Literal, not the production constant: aiohttp's own 405 uses a different value.
 ALLOW_LITERAL = "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS"
@@ -297,7 +300,7 @@ async def test_switches_admin_only(
     assert rt.country_filter is True
 
     registry = er.async_get(hass)
-    for entity_id in (LOGIN_LOCK, COUNTRY_FILTER, METHOD_FILTER, LOG_BLOCKED):
+    for entity_id in (LOGIN_LOCK, COUNTRY_FILTER, METHOD_FILTER, LOG_BLOCKED, TRIPWIRE):
         assert registry.async_get(entity_id).entity_category is EntityCategory.CONFIG
 
 
@@ -3134,3 +3137,128 @@ def test_build_settings_jail_days() -> None:
         build_settings({**base, CONF_JAIL_DAYS: "x"})
     assert build_safe_settings({**base, CONF_JAIL_DAYS: "x"}).jail_days == 30
     assert build_safe_settings({**base, CONF_JAIL_DAYS: 7}).jail_days == 7
+
+
+# --- jail wiring --------------------------------------------------------------
+
+SCANNER = "34.77.83.204"  # global; NL in the fake database below
+
+
+def _scanner_nl(hass: HomeAssistant) -> None:
+    hass.data[DOMAIN].geoip = FakeGeoIP({SCANNER: "NL", FOREIGN: "US", FOREIGN_NL: "NL"})
+
+
+async def _trip_twice(client) -> None:
+    for path in ("/.env", "/.git/HEAD"):
+        assert (await client.get(path, headers=_xff(SCANNER))).status == 403
+
+
+async def test_tripwire_switch_default_off_and_gates_the_jail(
+    hass: HomeAssistant, hass_client_no_auth
+) -> None:
+    await _setup(hass)
+    _scanner_nl(hass)
+    rt = hass.data[DOMAIN]
+    assert hass.states.get(TRIPWIRE).state == STATE_OFF
+    client = await hass_client_no_auth()
+    assert (await client.get("/.env", headers=_xff(SCANNER))).status != 403
+    await hass.services.async_call("switch", "turn_on", {"entity_id": TRIPWIRE}, blocking=True)
+    assert rt.tripwire is True
+    await _trip_twice(client)
+    assert (await client.get("/api/hafw_test", headers=_xff(SCANNER))).status == 403
+
+
+async def test_tripwire_switch_restores(hass: HomeAssistant) -> None:
+    mock_restore_cache(hass, [State(TRIPWIRE, STATE_ON)])
+    await _setup(hass)
+    assert hass.data[DOMAIN].tripwire is True
+
+
+async def test_jail_is_persisted_and_loaded_at_setup(
+    hass: HomeAssistant, hass_client_no_auth, hass_storage
+) -> None:
+    await _setup(hass)
+    _scanner_nl(hass)
+    hass.data[DOMAIN].tripwire = True
+    client = await hass_client_no_auth()
+    await _trip_twice(client)
+    await _fire_debounce(hass)
+    assert SCANNER in hass_storage[STORE_KEY]["data"]["entries"]
+
+
+async def test_stored_jail_enforces_after_setup(
+    hass: HomeAssistant, hass_client_no_auth, hass_storage
+) -> None:
+    hass_storage[STORE_KEY] = {
+        "version": 1,
+        "minor_version": 1,
+        "key": STORE_KEY,
+        "data": {
+            "entries": {
+                SCANNER: {"since": START, "until": None, "category": "env", "country": "NL"}
+            }
+        },
+    }
+    mock_restore_cache(hass, [State(TRIPWIRE, STATE_ON)])
+    await _setup(hass)
+    _scanner_nl(hass)
+    client = await hass_client_no_auth()
+    assert (await client.get("/api/hafw_test", headers=_xff(SCANNER))).status == 403
+
+
+async def test_reload_keeps_the_jail(hass: HomeAssistant, hass_client_no_auth) -> None:
+    entry = await _setup(hass)
+    _scanner_nl(hass)
+    rt = hass.data[DOMAIN]
+    await hass.services.async_call("switch", "turn_on", {"entity_id": TRIPWIRE}, blocking=True)
+    client = await hass_client_no_auth()
+    await _trip_twice(client)
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert hass.data[DOMAIN] is rt
+    assert rt.jail.contains(ip_address(SCANNER)) is True
+
+
+async def test_unlock_releases_the_client(hass: HomeAssistant, hass_client_no_auth) -> None:
+    await _setup(hass)
+    _scanner_nl(hass)
+    rt = hass.data[DOMAIN]
+    rt.tripwire = True
+    client = await hass_client_no_auth()
+    await _trip_twice(client)
+    resp = await client.post(UNLOCK_URL, data={"code": _code(SECRET)}, headers=_xff(SCANNER))
+    assert resp.status == 200
+    assert rt.jail.contains(ip_address(SCANNER)) is False
+
+
+async def test_daily_update_purges_the_jail(hass: HomeAssistant) -> None:
+    await _setup(hass)
+    rt = hass.data[DOMAIN]
+    with patch.object(rt.jail, "purge") as purge:
+        await _fire_daily(hass)
+    purge.assert_called()
+
+
+async def test_remove_deletes_the_jail_store(
+    hass: HomeAssistant, hass_client_no_auth, hass_storage
+) -> None:
+    entry = await _setup(hass)
+    _scanner_nl(hass)
+    hass.data[DOMAIN].tripwire = True
+    client = await hass_client_no_auth()
+    await _trip_twice(client)
+    await _fire_debounce(hass)
+    assert STORE_KEY in hass_storage
+    assert await hass.config_entries.async_remove(entry.entry_id)
+    await hass.async_block_till_done()
+    await _fire_debounce(hass)
+    assert STORE_KEY not in hass_storage
+    assert hass.data[DOMAIN].jail.entries(dt_util.utcnow()) == []
+
+
+async def test_disable_resets_the_tripwire_flag(hass: HomeAssistant) -> None:
+    entry = await _setup(hass)
+    hass.data[DOMAIN].tripwire = True
+    await hass.config_entries.async_set_disabled_by(entry.entry_id, ConfigEntryDisabler.USER)
+    await hass.async_block_till_done()
+    assert hass.data[DOMAIN].tripwire is False

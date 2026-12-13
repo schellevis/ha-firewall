@@ -44,6 +44,7 @@ from .const import (
 from .blocklog import BlockLog
 from .geoip import ASN, COUNTRY, GeoIPDatabase
 from .hook import hook_order_ok, install_hook
+from .jail import Jail, jail_store
 from .rules import format_asn
 from .runtime import (
     BlockStats,
@@ -236,6 +237,11 @@ async def _async_get_manager(hass: HomeAssistant, entry: ConfigEntry) -> UnlockM
         live: FirewallRuntime | None = hass.data.get(DOMAIN)
         return live.settings.unlock_minutes if live is not None else DEFAULT_UNLOCK_MINUTES
 
+    def release(ip: Any) -> None:
+        live: FirewallRuntime | None = hass.data.get(DOMAIN)
+        if live is not None:
+            live.jail.release(ip)
+
     def country(ip: Any) -> str | None:
         live: FirewallRuntime | None = hass.data.get(DOMAIN)
         if live is None or not live.geoip.loaded:
@@ -253,6 +259,7 @@ async def _async_get_manager(hass: HomeAssistant, entry: ConfigEntry) -> UnlockM
         enrolled_counter=enrolled,
         minutes_getter=minutes,
         country_getter=country,
+        on_unlock=release,
     )
     await manager.async_load()
     hass.data[UNLOCK_MANAGER_KEY] = manager
@@ -279,6 +286,7 @@ def _create_state(hass: HomeAssistant, entry: ConfigEntry) -> FirewallRuntime:
         geoip=GeoIPDatabase(hass, directory, COUNTRY),
         asn_db=GeoIPDatabase(hass, directory, ASN),
         block_log=BlockLog(directory / BLOCK_LOG_FILE),
+        jail=Jail(jail_store(hass)),
     )
     hass.data[DOMAIN] = rt
 
@@ -344,6 +352,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: FirewallConfigEntry) -> 
 
     if not rt.geoip.loaded:
         await rt.geoip.async_load()
+    if not rt.jail.loaded:
+        # The hook already enforces; hits meanwhile are merged on load.
+        await rt.jail.async_load()
     entry.async_create_background_task(
         hass, rt.geoip.async_update(), "ha_firewall geoip update"
     )
@@ -383,6 +394,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: FirewallConfigEntry) -> 
     async def _daily_update(_now: Any) -> None:
         if active(hass) is None:
             return
+        rt.jail.purge(dt_util.utcnow())
         await rt.geoip.async_update()
         await _async_sync_asn(hass)
 
@@ -424,6 +436,10 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
         end_lifetime(hass, rt)
         if (pending := rt.retiring) is not None and not pending.done():
             await pending
+    if rt is not None:
+        await rt.jail.async_remove()
+    else:
+        await jail_store(hass).async_remove()
     await hass.async_add_executor_job(
         _delete_record, hass.config.path(".storage", RECORD_FILE)
     )
