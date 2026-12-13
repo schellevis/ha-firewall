@@ -10,7 +10,7 @@ import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from homeassistant.config_entries import SOURCE_USER
+from homeassistant.config_entries import SOURCE_USER, ConfigEntryDisabler
 from multidict import CIMultiDict
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
@@ -23,6 +23,7 @@ import pytest
 from custom_components.ha_firewall.const import (
     CONF_ALLOWED_ASNS,
     CONF_ALLOWED_COUNTRIES,
+    CONF_JAIL_DAYS,
     CONF_LOG_BLOCKED,
     CONF_TOTP_SECRET,
     CONF_TRUSTED_NETWORKS,
@@ -78,6 +79,7 @@ async def test_user_step_defaults(hass: HomeAssistant) -> None:
         CONF_ALLOWED_COUNTRIES: ["NL"],
         CONF_TRUSTED_NETWORKS: [],
         CONF_UNLOCK_MINUTES: 60,
+        CONF_JAIL_DAYS: 30,
         CONF_ALLOWED_ASNS: [],
     }
 
@@ -146,6 +148,7 @@ async def test_full_flow_creates_entry(hass: HomeAssistant) -> None:
         CONF_ALLOWED_COUNTRIES: ["NL", "DE"],
         CONF_TRUSTED_NETWORKS: ["192.0.2.0/24"],
         CONF_UNLOCK_MINUTES: 30,
+        CONF_JAIL_DAYS: 30,
         CONF_ALLOWED_ASNS: [],
     }
     await hass.async_block_till_done()
@@ -240,6 +243,7 @@ async def test_options_settings_in_place(hass: HomeAssistant) -> None:
         CONF_ALLOWED_COUNTRIES: ["NL", "DE"],
         CONF_TRUSTED_NETWORKS: ["192.0.2.0/24"],
         CONF_UNLOCK_MINUTES: 30,
+        CONF_JAIL_DAYS: 30,
         CONF_ALLOWED_ASNS: [],
     }
     assert hass.data[DOMAIN] is rt
@@ -691,3 +695,93 @@ async def test_check_connection_asn_address_unknown(hass: HomeAssistant) -> None
     assert ph["asn_db"] == "2026-11"
     assert ph["asn_allowed"] == "—"
     assert ph["access_result"] == "⛔"
+
+
+async def test_settings_jail_days(hass: HomeAssistant) -> None:
+    entry = await _entry(hass)
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {"next_step_id": "settings"}
+    )
+    defaults = {str(k): k.default() for k in result["data_schema"].schema}
+    assert defaults[CONF_JAIL_DAYS] == 30
+    # The selector caps the UI at 3650 (HA rejects larger values before the
+    # step runs); submit a valid non-default boundary.
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {**USER_INPUT, CONF_JAIL_DAYS: 3650}
+    )
+    await hass.async_block_till_done()
+    assert entry.options[CONF_JAIL_DAYS] == 3650
+    assert hass.data[DOMAIN].settings.jail_days == 3650
+
+
+@pytest.mark.parametrize(
+    ("days", "expected"), [(99999, 3650), (-3, 0), (0, 0), ("12", 12), ("x", 30)]
+)
+def test_validate_settings_clamps_jail_days(days, expected) -> None:
+    """API writes cannot store an out-of-range jail duration."""
+    from custom_components.ha_firewall.config_flow import _validate_settings
+
+    cleaned, errors = _validate_settings(
+        {
+            CONF_ALLOWED_COUNTRIES: ["NL"],
+            CONF_TRUSTED_NETWORKS: [],
+            CONF_UNLOCK_MINUTES: 60,
+            CONF_JAIL_DAYS: days,
+        }
+    )
+    assert errors == {}
+    assert cleaned[CONF_JAIL_DAYS] == expected
+
+
+async def test_check_connection_reports_the_jail(hass: HomeAssistant) -> None:
+    entry = await _entry(hass)
+    rt = hass.data[DOMAIN]
+    rt.geoip = _FakeGeoIP({"34.77.83.204": "NL"})
+    ph = await _check_placeholders(hass, entry, "34.77.83.204")
+    assert ph["tripwire"] == "❌" and ph["jailed"] == "❌"
+    assert ph["jail_category"] == ph["jail_since"] == ph["jail_until"] == "—"
+
+    rt.tripwire = True
+    now = dt_util.utcnow()
+    # Expired entry: reported as not jailed, and peek leaves it in place.
+    past = now - timedelta(days=2)
+    for _ in range(2):
+        rt.jail.hit(ip_address("34.77.83.204"), category="vcs", country="NL", days=1, now=past)
+    ph = await _check_placeholders(hass, entry, "34.77.83.204")
+    assert ph["jailed"] == "❌" and ph["jail_until"] == "—"
+    assert len(rt.jail._entries) == 1
+
+    # Permanent entry.
+    rt.jail.release_all()
+    for _ in range(2):
+        rt.jail.hit(ip_address("34.77.83.204"), category="env", country="NL", days=0, now=now)
+    ph = await _check_placeholders(hass, entry, "34.77.83.204")
+    assert ph["tripwire"] == "✅" and ph["jailed"] == "✅" and ph["jail_until"] == "∞"
+    assert ph["jail_category"] == "env"
+    assert ph["jail_since"] == dt_util.as_local(now).strftime("%Y-%m-%d %H:%M")
+    assert ph["access_result"] == "⛔" and ph["login_result"] == "⛔"
+
+    # Finite entry.
+    rt.jail.release_all()
+    for _ in range(2):
+        rt.jail.hit(ip_address("34.77.83.204"), category="php", country="NL", days=7, now=now)
+    ph = await _check_placeholders(hass, entry, "34.77.83.204")
+    assert ph["jail_until"] == dt_util.as_local(now + timedelta(days=7)).strftime(
+        "%Y-%m-%d %H:%M"
+    )
+
+
+async def test_check_connection_jail_keys_without_runtime(hass: HomeAssistant) -> None:
+    """Without an enabled entry every jail placeholder is the dash."""
+    entry = await _entry(hass)
+    await hass.config_entries.async_set_disabled_by(entry.entry_id, ConfigEntryDisabler.USER)
+    await hass.async_block_till_done()
+    # A disabled entry cannot open its options flow; call the helper directly.
+    from custom_components.ha_firewall.config_flow import FirewallOptionsFlow
+
+    flow = FirewallOptionsFlow()
+    flow.hass = hass
+    ph = flow._connection_placeholders()
+    for key in ("tripwire", "jailed", "jail_category", "jail_since", "jail_until"):
+        assert ph[key] == "—"

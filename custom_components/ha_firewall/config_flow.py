@@ -30,6 +30,7 @@ from homeassistant.helpers.selector import (
     TextSelector,
     TextSelectorConfig,
 )
+from homeassistant.util import dt as dt_util
 import probatio
 import pyotp
 
@@ -37,15 +38,18 @@ from .const import (
     CONF_ALLOWED_ASNS,
     CONF_ALLOWED_COUNTRIES,
     CONF_ENROLLED_COUNTER,
+    CONF_JAIL_DAYS,
     CONF_TOTP_SECRET,
     CONF_TRUSTED_NETWORKS,
     CONF_UNLOCK_ID,
     CONF_UNLOCK_MINUTES,
     DEFAULT_ALLOWED_ASNS,
     DEFAULT_ALLOWED_COUNTRIES,
+    DEFAULT_JAIL_DAYS,
     DEFAULT_TRUSTED_NETWORKS,
     DEFAULT_UNLOCK_MINUTES,
     DOMAIN,
+    MAX_JAIL_DAYS,
     MAX_UNLOCK_MINUTES,
     MIN_UNLOCK_MINUTES,
     UNLOCK_PATH_PREFIX,
@@ -54,6 +58,7 @@ from .hook import forwarded_for
 from .rules import (
     AsnInfo,
     check,
+    clamp_jail_days,
     clamp_minutes,
     format_asn,
     parse_asns,
@@ -137,6 +142,14 @@ def _settings_schema(defaults: Mapping[str, Any]) -> probatio.Schema:
                     mode=NumberSelectorMode.BOX,
                 )
             ),
+            probatio.Required(
+                CONF_JAIL_DAYS,
+                default=defaults.get(CONF_JAIL_DAYS, DEFAULT_JAIL_DAYS),
+            ): NumberSelector(
+                NumberSelectorConfig(
+                    min=0, max=MAX_JAIL_DAYS, step=1, mode=NumberSelectorMode.BOX
+                )
+            ),
         }
     )
 
@@ -168,10 +181,15 @@ def _validate_settings(
         )
     except ValueError:
         minutes = DEFAULT_UNLOCK_MINUTES
+    try:
+        jail_days = clamp_jail_days(user_input.get(CONF_JAIL_DAYS, DEFAULT_JAIL_DAYS))
+    except ValueError:
+        jail_days = DEFAULT_JAIL_DAYS
     cleaned = {
         CONF_ALLOWED_COUNTRIES: countries,
         CONF_TRUSTED_NETWORKS: networks,
         CONF_UNLOCK_MINUTES: minutes,
+        CONF_JAIL_DAYS: jail_days,
         CONF_ALLOWED_ASNS: asns,
     }
     return cleaned, errors
@@ -213,6 +231,11 @@ _CHECK_KEYS = (
     "country_filter",
     "login_result",
     "access_result",
+    "tripwire",
+    "jailed",
+    "jail_category",
+    "jail_since",
+    "jail_until",
 )
 
 
@@ -360,7 +383,26 @@ class FirewallOptionsFlow(_TotpStepMixin, OptionsFlow):
             forwarded_for=chain,
             lookup_asn=asn_db.lookup if asn_loaded else None,
             allowed_asns=s.allowed_asns,
+            tripwire=rt.tripwire,
+            is_jailed=lambda ip: rt.jail.peek(ip) is not None,
         )
+        entry = (
+            rt.jail.peek(result.ip)
+            if result.ip is not None and result.ip.is_global
+            else None
+        )
+        if entry is None:
+            jail_until = jail_since = jail_category = _NONE
+        else:
+            jail_since = dt_util.as_local(entry.since).strftime("%Y-%m-%d %H:%M")
+            # A fixed string: stored entries with any other category are
+            # rejected on load (rules.TRIPWIRE_CATEGORIES).
+            jail_category = entry.category
+            jail_until = (
+                "∞"
+                if entry.until is None
+                else dt_util.as_local(entry.until).strftime("%Y-%m-%d %H:%M")
+            )
 
         def mark(value: bool) -> str:
             return _YES if value else _NO
@@ -380,6 +422,11 @@ class FirewallOptionsFlow(_TotpStepMixin, OptionsFlow):
             "country_filter": mark(rt.country_filter),
             "login_result": _YES if result.login.allowed else _BLOCKED,
             "access_result": _YES if result.access.allowed else _BLOCKED,
+            "tripwire": mark(rt.tripwire),
+            "jailed": mark(entry is not None),
+            "jail_category": jail_category,
+            "jail_since": jail_since,
+            "jail_until": jail_until,
         }
 
     async def async_step_settings(
