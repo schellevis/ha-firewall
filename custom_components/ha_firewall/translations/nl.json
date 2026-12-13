@@ -122,5 +122,33 @@
       "title": "AS-allowlist van HA Firewall bevat hostingnetwerken",
       "description": "De AS-allowlist bevat cloud- of hostingnetwerken: {asns}. Iedereen die in deze netwerken een server huurt komt door het landenfilter (niet langs de login-lock). Verwijder ze onder Instellingen, tenzij je ze echt nodig hebt. Alleen bekende providers worden herkend; geen waarschuwing betekent niet dat een netwerk veilig is."
     }
+  },
+  "services": {
+    "jail_release": {
+      "name": "Vrijlaten uit gevangenis",
+      "description": "Haalt een adres (een IPv6-adres geeft zijn /64) of alle adressen uit de gevangenis van HA Firewall.",
+      "fields": {
+        "ip": {
+          "name": "IP-adres",
+          "description": "Adres dat vrijgelaten wordt."
+        },
+        "all": {
+          "name": "Alle",
+          "description": "Laat alle opgesloten adressen vrij."
+        }
+      }
+    },
+    "jail_list": {
+      "name": "Gevangenis tonen",
+      "description": "Geeft de adressen die nu in de gevangenis van HA Firewall zitten."
+    }
+  },
+  "exceptions": {
+    "not_active": {
+      "message": "HA Firewall is niet ingesteld of staat uit."
+    },
+    "invalid_ip": {
+      "message": "Geef één geldig IP-adres op, of zet alle aan."
+    }
   }
 }

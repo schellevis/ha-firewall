@@ -122,5 +122,33 @@
       "title": "HA Firewall AS allowlist contains hosting networks",
       "description": "The AS allowlist contains cloud or hosting networks: {asns}. Anyone who rents a server in these networks passes the country filter (not the login lock). Remove them under Settings unless you really need them. Only well-known providers are recognised; no warning does not mean a network is safe."
     }
+  },
+  "services": {
+    "jail_release": {
+      "name": "Release from jail",
+      "description": "Removes an address (an IPv6 address releases its /64) or every address from the HA Firewall jail.",
+      "fields": {
+        "ip": {
+          "name": "IP address",
+          "description": "Address to release."
+        },
+        "all": {
+          "name": "All",
+          "description": "Release every jailed address."
+        }
+      }
+    },
+    "jail_list": {
+      "name": "List jail",
+      "description": "Returns the addresses currently in the HA Firewall jail."
+    }
+  },
+  "exceptions": {
+    "not_active": {
+      "message": "HA Firewall is not set up or is disabled."
+    },
+    "invalid_ip": {
+      "message": "Give one valid IP address, or set all."
+    }
   }
 }

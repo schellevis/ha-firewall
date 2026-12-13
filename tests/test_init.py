@@ -30,13 +30,14 @@ from homeassistant.const import (
     EntityCategory,
 )
 from homeassistant.core import Context, HomeAssistant, State
-from homeassistant.exceptions import Unauthorized
+from homeassistant.exceptions import ServiceValidationError, Unauthorized
 from homeassistant.helpers import entity_registry as er
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.restore_state import async_get as async_get_restore
 from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
+import probatio
 import pyotp
 from pytest_homeassistant.common import (
     MockConfigEntry,
@@ -3262,3 +3263,80 @@ async def test_disable_resets_the_tripwire_flag(hass: HomeAssistant) -> None:
     await hass.config_entries.async_set_disabled_by(entry.entry_id, ConfigEntryDisabler.USER)
     await hass.async_block_till_done()
     assert hass.data[DOMAIN].tripwire is False
+
+
+# --- jail services -------------------------------------------------------------
+
+
+async def _jail_scanner(hass: HomeAssistant, hass_client_no_auth) -> None:
+    _scanner_nl(hass)
+    hass.data[DOMAIN].tripwire = True
+    await _trip_twice(await hass_client_no_auth())
+
+
+async def test_jail_list_and_release(hass: HomeAssistant, hass_client_no_auth) -> None:
+    await _setup(hass)
+    await _jail_scanner(hass, hass_client_no_auth)
+    response = await hass.services.async_call(
+        DOMAIN, "jail_list", {}, blocking=True, return_response=True
+    )
+    assert response == {
+        "entries": [
+            {
+                "address": SCANNER,
+                "since": dt_util.utcnow().isoformat(),
+                "until": (dt_util.utcnow() + timedelta(days=30)).isoformat(),
+                "category": "vcs",
+                "country": "NL",
+            }
+        ]
+    }
+    await hass.services.async_call(DOMAIN, "jail_release", {"ip": f" {SCANNER} "}, blocking=True)
+    assert hass.data[DOMAIN].jail.contains(ip_address(SCANNER)) is False
+
+
+async def test_jail_release_all(hass: HomeAssistant, hass_client_no_auth) -> None:
+    await _setup(hass)
+    await _jail_scanner(hass, hass_client_no_auth)
+    await hass.services.async_call(DOMAIN, "jail_release", {"all": True}, blocking=True)
+    assert hass.data[DOMAIN].jail.entries(dt_util.utcnow()) == []
+
+
+@pytest.mark.parametrize("data", [{}, {"ip": "nonsense"}, {"ip": "0.0.0.0"}])
+async def test_jail_release_invalid(hass: HomeAssistant, data: dict) -> None:
+    await _setup(hass)
+    with pytest.raises(ServiceValidationError):
+        await hass.services.async_call(DOMAIN, "jail_release", data, blocking=True)
+
+
+async def test_jail_release_rejects_ip_and_all(hass: HomeAssistant) -> None:
+    await _setup(hass)
+    with pytest.raises(probatio.Invalid):  # Exclusive -> MultipleInvalid (an Invalid)
+        await hass.services.async_call(
+            DOMAIN, "jail_release", {"ip": SCANNER, "all": True}, blocking=True
+        )
+
+
+async def test_jail_services_are_admin_only(hass: HomeAssistant) -> None:
+    await _setup(hass)
+    user_group = await hass.auth.async_get_group(GROUP_ID_USER)
+    user = MockUser(groups=[user_group]).add_to_hass(hass)
+    context = Context(user_id=user.id)
+    with pytest.raises(Unauthorized):
+        await hass.services.async_call(
+            DOMAIN, "jail_list", {}, blocking=True, return_response=True, context=context
+        )
+    with pytest.raises(Unauthorized):
+        await hass.services.async_call(
+            DOMAIN, "jail_release", {"all": True}, blocking=True, context=context
+        )
+
+
+async def test_jail_services_without_active_entry(hass: HomeAssistant) -> None:
+    entry = await _setup(hass)
+    await hass.config_entries.async_set_disabled_by(entry.entry_id, ConfigEntryDisabler.USER)
+    await hass.async_block_till_done()
+    with pytest.raises(ServiceValidationError):
+        await hass.services.async_call(
+            DOMAIN, "jail_list", {}, blocking=True, return_response=True
+        )

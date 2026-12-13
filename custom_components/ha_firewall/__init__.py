@@ -18,10 +18,11 @@ from homeassistant.config_entries import (
 )
 from homeassistant.const import EVENT_HOMEASSISTANT_CLOSE, Platform
 from homeassistant.core import Event, HomeAssistant, callback
-from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers import config_validation as cv, issue_registry as ir
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.event import async_track_time_change, async_track_time_interval
+from homeassistant.helpers.typing import ConfigType
 from homeassistant.util import dt as dt_util
 
 from .const import (
@@ -46,6 +47,7 @@ from .geoip import ASN, COUNTRY, GeoIPDatabase
 from .hook import hook_order_ok, install_hook
 from .jail import Jail, jail_store
 from .rules import format_asn
+from .services import async_register_services
 from .runtime import (
     BlockStats,
     FirewallRuntime,
@@ -90,6 +92,14 @@ _UNLOAD_FOLLOWS = (
 )
 
 type FirewallConfigEntry = ConfigEntry[FirewallRuntime]
+
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+
+
+async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    """Register the integration's services."""
+    async_register_services(hass)
+    return True
 
 
 def device_info(entry: ConfigEntry) -> DeviceInfo:

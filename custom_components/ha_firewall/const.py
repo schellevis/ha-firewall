@@ -23,6 +23,8 @@ ALLOWED_METHODS = frozenset(
 )
 ALLOW_HEADER = "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS"
 EVENT_JAILED = "ha_firewall_jailed"
+SERVICE_JAIL_RELEASE = "jail_release"
+SERVICE_JAIL_LIST = "jail_list"
 NOTIFICATION_JAIL = "ha_firewall_jail"
 CONF_JAIL_DAYS = "jail_days"
 DEFAULT_JAIL_DAYS = 30
