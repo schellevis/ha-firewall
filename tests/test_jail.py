@@ -6,10 +6,14 @@ from datetime import UTC, datetime, timedelta
 from ipaddress import ip_address
 from unittest.mock import patch
 
+from homeassistant.const import EVENT_HOMEASSISTANT_FINAL_WRITE
+from homeassistant.core import HomeAssistant
+from homeassistant.util import dt as dt_util
 import pytest
+from pytest_homeassistant.common import async_fire_time_changed
 
 from custom_components.ha_firewall import jail as jail_module
-from custom_components.ha_firewall.jail import Jail, JailEntry
+from custom_components.ha_firewall.jail import STORE_KEY, Jail, JailEntry, jail_store
 
 NOW = datetime(2026, 12, 11, 12, 0, tzinfo=UTC)
 V4 = ip_address("34.77.83.204")
@@ -166,3 +170,198 @@ def test_purge_drops_expired_entries_and_stale_counters() -> None:
     assert [key for key, _ in jail.entries(later)] == ["2a01:4f8:1:2::/64"]
     # The stale counter is gone: one more hit does not jail.
     assert jail.hit(V4_OTHER, category="env", country=None, days=30, now=later) is None
+
+
+# --- persistence -------------------------------------------------------------
+
+
+def _raw(since: datetime, until: datetime | None, category: str) -> dict:
+    return {
+        "since": since.isoformat(),
+        "until": until.isoformat() if until else None,
+        "category": category,
+        "country": "BE",
+    }
+
+
+def _seed(hass_storage: dict, entries: dict) -> None:
+    hass_storage[STORE_KEY] = {
+        "version": 1,
+        "minor_version": 1,
+        "key": STORE_KEY,
+        "data": {"entries": entries},
+    }
+
+
+@pytest.fixture
+def after_delay(hass: HomeAssistant, freezer):
+    """Advance the (frozen) clock past the 10 s save delay and run the timers.
+
+    Store's delayed write re-checks the loop clock when its timer fires, so
+    the clock itself must move; firing timers alone can run the callback
+    early and reschedule it.
+    """
+
+    async def _run() -> None:
+        freezer.tick(timedelta(seconds=11))
+        async_fire_time_changed(hass)
+        await hass.async_block_till_done()
+
+    return _run
+
+
+async def test_saves_after_the_delay_and_reloads(
+    hass: HomeAssistant, hass_storage, after_delay
+) -> None:
+    jail = Jail(jail_store(hass))
+    await jail.async_load()
+    now = dt_util.utcnow()
+    _jail_it(jail, V4, now=now)
+    _jail_it(jail, V6, now=now, days=0)
+    assert STORE_KEY not in hass_storage
+    await after_delay()
+    saved = hass_storage[STORE_KEY]["data"]["entries"]
+    assert saved["34.77.83.204"] == _raw(now, now + timedelta(days=30), "env")
+    assert saved["2a01:4f8:1:2::/64"]["until"] is None
+
+    again = Jail(jail_store(hass))
+    await again.async_load()
+    assert again.get(V4, now) == jail.get(V4, now)
+    assert again.contains(V6_SAME_64, now) is True
+
+
+async def test_no_save_before_load_and_merge_on_load(
+    hass: HomeAssistant, hass_storage, after_delay
+) -> None:
+    now = dt_util.utcnow()
+    _seed(
+        hass_storage,
+        {
+            "34.77.83.204": _raw(now, now + timedelta(days=1), "env"),
+            "34.140.28.27": _raw(now, now + timedelta(days=30), "vcs"),
+            "2a01:4f8:1:2::/64": _raw(now, None, "php"),
+        },
+    )
+    jail = Jail(jail_store(hass))
+    _jail_it(jail, V4, now=now, days=30)  # longer than the stored entry
+    jail.release(V4_OTHER)  # only stored, released before load
+    await after_delay()
+    assert "34.140.28.27" in hass_storage[STORE_KEY]["data"]["entries"]  # untouched
+
+    await jail.async_load()
+    assert jail.loaded is True
+    assert jail.get(V4, now).until == now + timedelta(days=30)  # later until wins
+    assert jail.contains(V4_OTHER, now) is False
+    assert jail.contains(V6, now) is True
+    await after_delay()
+    assert set(hass_storage[STORE_KEY]["data"]["entries"]) == {
+        "34.77.83.204",
+        "2a01:4f8:1:2::/64",
+    }
+
+
+async def test_permanent_stored_entry_wins_the_merge(hass: HomeAssistant, hass_storage) -> None:
+    now = dt_util.utcnow()
+    _seed(hass_storage, {"34.77.83.204": _raw(now, None, "env")})
+    jail = Jail(jail_store(hass))
+    _jail_it(jail, V4, now=now, days=30)
+    await jail.async_load()
+    assert jail.get(V4, now).until is None
+
+
+async def test_release_all_before_load_drops_stored_entries(hass: HomeAssistant, hass_storage) -> None:
+    now = dt_util.utcnow()
+    _seed(hass_storage, {"34.140.28.27": _raw(now, None, "vcs")})
+    jail = Jail(jail_store(hass))
+    jail.release_all()
+    _jail_it(jail, V4, now=now)  # added after the release: kept
+    await jail.async_load()
+    assert [key for key, _ in jail.entries(now)] == ["34.77.83.204"]
+
+
+async def test_rejailed_after_release_before_load_is_kept(
+    hass: HomeAssistant, hass_storage, after_delay
+) -> None:
+    """A released permanent record never comes back through the merge."""
+    now = dt_util.utcnow()
+    _seed(hass_storage, {"34.77.83.204": _raw(now, None, "env")})
+    jail = Jail(jail_store(hass))
+    jail.release(V4)
+    _jail_it(jail, V4, now=now, days=5)
+    await jail.async_load()
+    assert jail.get(V4, now).until == now + timedelta(days=5)
+    await after_delay()
+    assert hass_storage[STORE_KEY]["data"]["entries"]["34.77.83.204"]["until"] == (
+        now + timedelta(days=5)
+    ).isoformat()
+
+
+async def test_invalid_records_are_skipped(hass: HomeAssistant, hass_storage) -> None:
+    now = dt_util.utcnow()
+    good = _raw(now, None, "env")
+    _seed(
+        hass_storage,
+        {
+            "not-an-ip": good,
+            "10.0.0.1": good,  # not global
+            "2a01:4f8::/48": good,  # not a /64
+            "2a01:4f8:1:2::1": good,  # IPv6 keys are /64 networks
+            "2a01:4f8:1:3::%x/64": good,  # scoped key (client text)
+            "34.140.28.30": {**good, "category": "x[y](z)"},  # not a known category
+            "34.140.28.27": {"since": "garbage", "until": None, "category": "env"},
+            "34.140.28.28": {**good, "until": "garbage"},
+            "34.140.28.29": {**good, "category": 5},
+            "34.77.83.204": good,
+        },
+    )
+    jail = Jail(jail_store(hass))
+    await jail.async_load()
+    assert [key for key, _ in jail.entries(now)] == ["34.77.83.204"]
+
+
+async def test_bad_envelope_loads_empty(hass: HomeAssistant, hass_storage) -> None:
+    hass_storage[STORE_KEY] = {
+        "version": 1, "minor_version": 1, "key": STORE_KEY, "data": ["x"],
+    }
+    jail = Jail(jail_store(hass))
+    await jail.async_load()
+    assert jail.loaded is True
+    assert jail.entries(dt_util.utcnow()) == []
+
+
+async def test_load_error_keeps_memory_only(
+    hass: HomeAssistant, hass_storage, caplog, after_delay
+) -> None:
+    store = jail_store(hass)
+    jail = Jail(store)
+    with patch.object(store, "async_load", side_effect=OSError("disk")):
+        await jail.async_load()
+    assert jail.loaded is True
+    _jail_it(jail, V4, now=dt_util.utcnow())
+    await after_delay()
+    assert STORE_KEY not in hass_storage  # the unreadable file is never overwritten
+    assert "could not load the jail (OSError)" in caplog.text
+
+
+async def test_final_write_flushes_a_pending_save(hass: HomeAssistant, hass_storage) -> None:
+    jail = Jail(jail_store(hass))
+    await jail.async_load()
+    _jail_it(jail, V4, now=dt_util.utcnow())
+    hass.bus.async_fire(EVENT_HOMEASSISTANT_FINAL_WRITE)
+    await hass.async_block_till_done()
+    assert "34.77.83.204" in hass_storage[STORE_KEY]["data"]["entries"]
+
+
+async def test_async_remove_deletes_the_file_and_memory(
+    hass: HomeAssistant, hass_storage, after_delay
+) -> None:
+    jail = Jail(jail_store(hass))
+    await jail.async_load()
+    _jail_it(jail, V4, now=dt_util.utcnow())
+    await after_delay()
+    assert STORE_KEY in hass_storage
+    _jail_it(jail, V6, now=dt_util.utcnow())  # pending save
+    await jail.async_remove()
+    await after_delay()
+    assert STORE_KEY not in hass_storage
+    assert jail.entries(dt_util.utcnow()) == []

@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from ipaddress import IPv4Address, IPv6Network, ip_address, ip_network
 import logging
 from typing import Any
 
@@ -17,7 +18,13 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
-from .rules import IPAddress, Source, source_key
+from .rules import (
+    IPV6_SOURCE_PREFIX,
+    TRIPWIRE_CATEGORIES,
+    IPAddress,
+    Source,
+    source_key,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -59,6 +66,11 @@ class Jail:
         # key -> (hits in the current window, start of that window)
         self._hits: OrderedDict[Source, tuple[int, datetime]] = OrderedDict()
         self._loaded = store is None
+        self._load_failed = False
+        # Changes made before the load finished: applied to the stored data.
+        self._released_before_load: set[Source] = set()
+        self._release_all_before_load = False
+        self._dirty = False
 
     @property
     def loaded(self) -> bool:
@@ -143,16 +155,22 @@ class Jail:
     def _add(self, key: Source, entry: JailEntry) -> None:
         self._entries.pop(key, None)
         self._entries[key] = entry
+        # A release before load stays recorded even if the key is jailed
+        # again: load must still drop the old stored record (which may be
+        # permanent) before merging this newer in-memory entry.
         while len(self._entries) > MAX_ENTRIES:
             self._entries.popitem(last=False)
         self._changed()
 
     def release(self, ip: IPAddress) -> bool:
-        """Release one client; True if it was jailed."""
+        """Release one client; True if it was jailed (in memory, before load)."""
         key = source_key(ip)
         self._hits.pop(key, None)
         removed = self._entries.pop(key, None) is not None
-        if removed:
+        if not self._loaded:
+            self._released_before_load.add(key)
+            self._changed()
+        elif removed:
             self._changed()
         return removed
 
@@ -161,6 +179,9 @@ class Jail:
         count = len(self._entries)
         self._entries.clear()
         self._hits.clear()
+        if not self._loaded:
+            self._release_all_before_load = True
+            self._released_before_load.clear()
         self._changed()
         return count
 
@@ -177,4 +198,134 @@ class Jail:
 
     @callback
     def _changed(self) -> None:
-        """Schedule a save (persistence is added in the next task)."""
+        """Schedule a save; before the load (or after a failed one) never."""
+        if self._store is None or self._load_failed:
+            return
+        if not self._loaded:
+            self._dirty = True
+            return
+        self._store.async_delay_save(self._snapshot, SAVE_DELAY)
+
+    def _snapshot(self) -> dict[str, Any]:
+        """Immutable copy of the entries, built when the save runs."""
+        return {
+            "entries": {
+                str(key): {
+                    "since": entry.since.isoformat(),
+                    "until": entry.until.isoformat() if entry.until else None,
+                    "category": entry.category,
+                    "country": entry.country,
+                }
+                for key, entry in self._entries.items()
+            }
+        }
+
+    async def async_load(self) -> None:
+        """Load stored entries and merge them with entries added meanwhile.
+
+        Never raises: on a read error the jail stays memory-only and the file
+        is left untouched. Called once per process (setup), after the request
+        hook already enforces.
+        """
+        if self._loaded or self._store is None:
+            return
+        try:
+            data = await self._store.async_load()
+        except Exception as err:  # noqa: BLE001 - keep enforcing from memory
+            _LOGGER.error(
+                "HA Firewall: could not load the jail (%s); jail entries are "
+                "kept in memory only until the next restart",
+                type(err).__name__,
+            )
+            self._load_failed = True
+            self._loaded = True
+            return
+        stored = _parse_entries(data)
+        if self._release_all_before_load:
+            stored.clear()
+        for key in self._released_before_load:
+            stored.pop(key, None)
+        merged: OrderedDict[Source, JailEntry] = OrderedDict(stored)
+        for key, entry in self._entries.items():
+            previous = merged.pop(key, None)
+            merged[key] = entry if previous is None else _longer(previous, entry)
+        while len(merged) > MAX_ENTRIES:
+            merged.popitem(last=False)
+        self._entries = merged
+        self._released_before_load.clear()
+        self._release_all_before_load = False
+        self._loaded = True
+        if self._dirty:
+            self._dirty = False
+            self._changed()
+
+    async def async_remove(self) -> None:
+        """Forget every entry and delete the storage file (entry removal)."""
+        self._entries.clear()
+        self._hits.clear()
+        if self._store is not None:
+            await self._store.async_remove()
+
+
+def _longer(a: JailEntry, b: JailEntry) -> JailEntry:
+    """Merge rule: the entry that lasts longer wins (None = permanent)."""
+    if a.until is None:
+        return a
+    if b.until is None:
+        return b
+    return a if a.until >= b.until else b
+
+
+def _parse_key(raw: str) -> Source | None:
+    """A stored key: a global IPv4 address or a global IPv6 /64 (no scope id)."""
+    if "%" in raw:
+        return None
+    try:
+        if "/" in raw:
+            net = ip_network(raw, strict=True)
+            if (
+                isinstance(net, IPv6Network)
+                and net.prefixlen == IPV6_SOURCE_PREFIX
+                and net.network_address.is_global
+            ):
+                return net
+            return None
+        ip = ip_address(raw)
+    except ValueError:
+        return None
+    return ip if isinstance(ip, IPv4Address) and ip.is_global else None
+
+
+def _parse_time(raw: object) -> datetime | None:
+    if not isinstance(raw, str):
+        return None
+    try:
+        parsed = dt_util.parse_datetime(raw)
+    except ValueError:
+        return None
+    return parsed if parsed is not None and parsed.tzinfo is not None else None
+
+
+def _parse_entries(data: object) -> dict[Source, JailEntry]:
+    """Valid stored entries in file order; anything malformed is skipped."""
+    result: dict[Source, JailEntry] = {}
+    if not isinstance(data, dict) or not isinstance(entries := data.get("entries"), dict):
+        return result
+    for raw_key, raw in entries.items():
+        key = _parse_key(raw_key) if isinstance(raw_key, str) else None
+        if key is None or not isinstance(raw, dict):
+            continue
+        since = _parse_time(raw.get("since"))
+        until_raw = raw.get("until")
+        until = _parse_time(until_raw)
+        category = raw.get("category")
+        country = raw.get("country")
+        if (
+            since is None
+            or (until_raw is not None and until is None)
+            or category not in TRIPWIRE_CATEGORIES
+            or not (country is None or isinstance(country, str))
+        ):
+            continue
+        result[key] = JailEntry(since, until, category, country[:8] if country else None)
+    return result
