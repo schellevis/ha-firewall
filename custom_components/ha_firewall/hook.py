@@ -144,6 +144,47 @@ def _jail_hit(
         _LOGGER.exception("HA Firewall: recording a tripwire hit failed")
 
 
+def record_block(
+    hass: HomeAssistant,
+    rt: FirewallRuntime,
+    *,
+    rule: str,
+    ip_str: str,
+    country: str | None,
+    method: str,
+    path: str | None,
+    source: str | None,
+    now: datetime,
+) -> None:
+    """Record one block: block log (unthrottled), daily stats, throttled event and log line.
+
+    Shared by the HTTP middleware and the front door. Every argument must already be
+    sanitized. Never raises into the caller's decision (the caller has decided already).
+    """
+    stats = rt.stats
+    if rt.log_blocked and (block_log := rt.block_log) is not None:
+        block_log.write(format_line(now, rule, ip_str, country, method, path))
+    if stats.record(ip_str, country, rule, path or "", now):
+        hass.bus.async_fire(
+            EVENT_BLOCKED,
+            {
+                "ip": ip_str,
+                "country": country,
+                "path": path,
+                "method": method,
+                "rule": rule,
+                "source": source,
+            },
+        )
+        _LOGGER.warning("Blocked %s request from %s (%s) to %s", rule, ip_str, country, path)
+        if suppressed := stats.take_suppressed():
+            _LOGGER.warning(
+                "HA Firewall: %d further blocked requests were not logged "
+                "individually (rate limit); see the blocked-today sensor",
+                suppressed,
+            )
+
+
 def _build_middleware(hass: HomeAssistant) -> Callable[..., Awaitable[web.StreamResponse]]:
     """Create the firewall middleware bound to hass."""
 
@@ -202,38 +243,18 @@ def _build_middleware(hass: HomeAssistant) -> Callable[..., Awaitable[web.Stream
         path = sanitize(request.path)
         country = sanitize(decision.country, 8)
         now = dt_util.utcnow()
-        stats = rt.stats
         method = sanitize(request.method, 16)
-        if rt.log_blocked and (block_log := rt.block_log) is not None:
-            # Every block, unthrottled: queued only, a thread does the I/O.
-            block_log.write(
-                format_line(now, rule.value, ip_str, country, method, path)
-            )
-        if stats.record(ip_str, country, rule.value, path or "", now):
-            hass.bus.async_fire(
-                EVENT_BLOCKED,
-                {
-                    "ip": ip_str,
-                    "country": country,
-                    "path": path,
-                    "method": method,
-                    "rule": rule.value,
-                    "source": decision.source,
-                },
-            )
-            _LOGGER.warning(
-                "Blocked %s request from %s (%s) to %s",
-                rule.value,
-                ip_str,
-                country,
-                path,
-            )
-            if suppressed := stats.take_suppressed():
-                _LOGGER.warning(
-                    "HA Firewall: %d further blocked requests were not logged "
-                    "individually (rate limit); see the blocked-today sensor",
-                    suppressed,
-                )
+        record_block(
+            hass,
+            rt,
+            rule=rule.value,
+            ip_str=ip_str,
+            country=country,
+            method=method,
+            path=path,
+            source=decision.source,
+            now=now,
+        )
         if rule is Rule.TRIPWIRE and client is not None:
             _jail_hit(hass, rt, request, client, ip_str, country, now)
         return _block_response(request, rule)

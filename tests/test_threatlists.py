@@ -681,3 +681,19 @@ async def test_list_file_write_error_skips_only_that_list(lists, aioclient_mock,
     assert lists._meta["blocklist_de"]["last_ok"] is False
     assert "list blocklist_de not stored (PermissionError)" in caplog.text
     assert not (lists._directory / "blocklist_de.txt").exists()
+
+
+async def test_door_id_only_door_safe_selected_loaded_fresh(lists, aioclient_mock) -> None:
+    aioclient_mock.get(ABUSE_URL, text=_body())
+    aioclient_mock.get(BL_URL, text=_body())
+    await lists.async_load()
+    await _configure(lists, "abuseipdb", "blocklist_de", key=KEY)
+    t = dt_util.utcnow()
+    await lists.async_refresh(t)
+    ip = ip_address(LISTED)
+    assert lists.lookup_id(ip) == "abuseipdb"
+    assert lists.door_id(ip, t) == "abuseipdb"  # door-safe, fresh
+    assert lists.door_id(ip, t + tl.STALE_AFTER + timedelta(seconds=1)) is None  # stale at the door
+    lists.set_selection(frozenset({"blocklist_de"}), KEY, 2)
+    assert lists.door_id(ip, t) is None  # blocklist_de is not door-safe
+    assert lists.door_id(ip_address("8.8.8.8"), t) is None

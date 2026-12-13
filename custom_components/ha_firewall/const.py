@@ -96,3 +96,10 @@ MAX_IPSUM_SCORE = 8
 ISSUE_THREAT_LIST_UNAVAILABLE = "threat_list_unavailable"
 ISSUE_THREAT_LIST_STALE = "threat_list_stale"
 ISSUE_ABUSEIPDB_KEY = "abuseipdb_key_invalid"
+
+# Front door (phase 3): path-independent rules on the Nabu Casa connector.
+CONF_FRONT_DOOR_COUNTRY = "front_door_country"
+DEFAULT_FRONT_DOOR_COUNTRY = False
+ISSUE_FRONT_DOOR_UNAVAILABLE = "front_door_unavailable"
+# HA cloud's DISPATCHER_REMOTE_UPDATE, pinned by the contract test.
+SIGNAL_CLOUD_REMOTE_UPDATE = "cloud_remote_update"

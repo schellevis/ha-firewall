@@ -448,6 +448,19 @@ class ThreatLists:
         found = ids_in(self.index.lookup(ip) & self._mask())
         return found[0] if found else None
 
+    def door_id(self, ip: IPAddress, now: datetime) -> str | None:
+        """First selected, loaded, door-safe list holding ip whose last success is fresh (front door)."""
+        found = self.index.lookup(ip) & self._mask()
+        if not found:
+            return None
+        for list_id in ids_in(found):
+            if not CATALOGUE[list_id].door_safe:
+                continue
+            ok = self.last_success(list_id)
+            if ok is not None and now - ok <= STALE_AFTER:
+                return list_id
+        return None
+
     def listed_ids(self, ip: IPAddress) -> tuple[str, ...]:
         """Every currently selected, loaded list holding the address (dry run)."""
         return ids_in(self.index.lookup(ip) & self._mask())

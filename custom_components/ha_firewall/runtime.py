@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     import asyncio
 
     from .blocklog import BlockLog
+    from .frontdoor import FrontDoor
     from .geoip import GeoIPDatabase
     from .rules import AsnInfo
 
@@ -25,6 +26,7 @@ from .const import (
     BLOCK_LOG_INTERVAL,
     CONF_ALLOWED_ASNS,
     CONF_ALLOWED_COUNTRIES,
+    CONF_FRONT_DOOR_COUNTRY,
     CONF_IPSUM_MIN_SCORE,
     CONF_JAIL_DAYS,
     CONF_THREAT_LISTS,
@@ -64,6 +66,7 @@ class FirewallSettings:
     jail_days: int = DEFAULT_JAIL_DAYS
     threat_lists: frozenset[str] = frozenset()
     ipsum_min_score: int = DEFAULT_IPSUM_MIN_SCORE
+    front_door_country: bool = False
 
 
 @dataclass
@@ -205,6 +208,7 @@ def build_settings(options: Mapping[str, Any]) -> FirewallSettings:
         ipsum_min_score=clamp_ipsum_score(
             options.get(CONF_IPSUM_MIN_SCORE, DEFAULT_IPSUM_MIN_SCORE)
         ),
+        front_door_country=options.get(CONF_FRONT_DOOR_COUNTRY) is True,
     )
 
 
@@ -277,6 +281,10 @@ def build_safe_settings(options: Mapping[str, Any]) -> FirewallSettings:
         )
     except Exception:  # noqa: BLE001 - fallback: the default score
         ipsum_min_score = DEFAULT_IPSUM_MIN_SCORE
+    try:
+        front_door_country = getter(CONF_FRONT_DOOR_COUNTRY) is True
+    except Exception:  # noqa: BLE001 - fallback: country rules stay off at the door
+        front_door_country = False
     return FirewallSettings(
         countries,
         tuple(trusted),
@@ -285,6 +293,7 @@ def build_safe_settings(options: Mapping[str, Any]) -> FirewallSettings:
         jail_days=jail_days,
         threat_lists=threat_lists,
         ipsum_min_score=ipsum_min_score,
+        front_door_country=front_door_country,
     )
 
 
@@ -315,11 +324,15 @@ class FirewallRuntime:
     threat_lists: bool = True
     # Opt-in (switch): write every blocked request to the block log file.
     log_blocked: bool = False
+    # Opt-in (switch): path-independent rules on the Nabu Casa connector.
+    front_door: bool = False
     stats: BlockStats = field(default_factory=BlockStats)
     # Process-wide jail; `_create_state` passes one backed by a Store.
     jail: Jail = field(default_factory=Jail)
     # Process-wide threat-list manager; `_create_state` passes one.
     threat: ThreatLists | None = None
+    # Front-door controller; `_create_state` passes one. None until then.
+    door: FrontDoor | None = None
     hook_installed: bool = False
     # The sensor restored the persisted count in this lifetime.
     stats_restored: bool = False
@@ -345,6 +358,7 @@ class FirewallRuntime:
         self.tripwire = False
         self.threat_lists = True
         self.log_blocked = False
+        self.front_door = False
 
 
 @callback
