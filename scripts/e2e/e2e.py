@@ -6,7 +6,7 @@ See docs/TESTING.md. Run from the repository root with the dev venv:
 Requires the docker CLI with access to a daemon, and network access (HA image,
 python:3.14-slim image, DB-IP download from inside the HA container).
 """
-import json, os, secrets, shutil, subprocess, sys, time, urllib.request, urllib.error, urllib.parse
+import ipaddress, json, os, secrets, shutil, subprocess, sys, time, urllib.request, urllib.error, urllib.parse
 import pyotp, maxminddb
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -22,6 +22,9 @@ REDIRECT = "http://127.0.0.1:18123/?auth_callback=1"
 LOG = []
 RESULTS = []
 SECRETS = set()
+ABUSE_KEY = os.environ.get("HAFW_E2E_ABUSEIPDB_KEY", "").strip()
+if ABUSE_KEY:
+    SECRETS.add(ABUSE_KEY)
 
 
 def red(s: str) -> str:
@@ -31,14 +34,15 @@ def red(s: str) -> str:
     return s
 
 
-def sh(*args, check=True):
-    r = subprocess.run(args, capture_output=True, text=True)
+def sh(*args, check=True, stdin=None):
+    r = subprocess.run(args, capture_output=True, text=True, input=stdin)
     if check and r.returncode:
-        raise RuntimeError(f"{args}: {r.stderr}")
+        # Never include the argument tuple (it can carry tokens) or unredacted stderr.
+        raise RuntimeError(f"command failed (exit {r.returncode}): {red(r.stderr)[:500]}")
     return r.stdout
 
 
-def host(method, path, kind="", body="", bearer=""):
+def host(method, path, kind="", body="", bearer="", secret_body=False):
     # "local" requests: from the client container WITHOUT X-Forwarded-For (peer 10.231.77.20 is private => local)
     if kind == "json":
         b = json.dumps(body)
@@ -46,7 +50,12 @@ def host(method, path, kind="", body="", bearer=""):
         b = urllib.parse.urlencode(body)
     else:
         b = ""
-    out = sh("docker", "exec", "hafw-e2e-client", "python", "/e2e/client_req.py", method, INNER + path, kind, b, "", bearer)
+    if secret_body:
+        out = sh("docker", "exec", "-i", "hafw-e2e-client", "python", "/e2e/client_req.py",
+                 method, INNER + path, kind, "-", "", bearer, stdin=b)
+    else:
+        out = sh("docker", "exec", "hafw-e2e-client", "python", "/e2e/client_req.py",
+                 method, INNER + path, kind, b, "", bearer)
     res = json.loads(out)
     LOG.append(red(f"local(10.231.77.20, no XFF) {method} {path} -> {res['status']}"))
     return res
@@ -238,11 +247,86 @@ def main():
     r = host("POST", "/api/services/switch/turn_off", "json", {"entity_id": "switch.ha_firewall_tripwire"}, bearer=access)
     expect("tripwire switched off", r["status"] == 200, r)
 
+    # --- threat lists (real downloads from the HA container, one source at a time) ---
+    sources = ["blocklist_de", "ipsum"] + (["abuseipdb"] if ABUSE_KEY else [])
+    if not ABUSE_KEY:
+        LOG.append("HAFW_E2E_ABUSEIPDB_KEY not set: AbuseIPDB stage skipped")
+    entry_id = json.loads(host("GET", "/api/config/config_entries/entry?domain=ha_firewall", bearer=access)["body"])[0]["entry_id"]
+
+    def select(ids, with_key=False):
+        r = host("POST", "/api/config/config_entries/options/flow", "json", {"handler": entry_id}, bearer=access)
+        fid = json.loads(r["body"])["flow_id"]
+        r = host("POST", f"/api/config/config_entries/options/flow/{fid}", "json", {"next_step_id": "threat_lists"}, bearer=access)
+        if json.loads(r["body"]).get("step_id") != "threat_lists":
+            return r
+        payload = {"threat_lists": ids, "ipsum_min_score": 2}
+        if with_key:
+            payload["abuseipdb_key"] = ABUSE_KEY
+        return host("POST", f"/api/config/config_entries/options/flow/{fid}", "json", payload,
+                    bearer=access, secret_body=with_key)
+
+    def list_file(list_id):
+        p = subprocess.run(["docker", "exec", "hafw-e2e-ha", "cat", f"/config/ha_firewall/threatlists/{list_id}.txt"],
+                           capture_output=True, text=True)
+        return p.stdout if p.returncode == 0 else ""
+
+    def listed_v4(list_id):
+        """Global IPv4 addresses on the list as stored (IPsum: score >= 2)."""
+        out = []
+        for line in list_file(list_id).splitlines():
+            parts = line.split()
+            if not parts or parts[0].startswith("#"):
+                continue
+            if list_id == "ipsum" and (len(parts) < 2 or not parts[1].isdigit() or int(parts[1]) < 2):
+                continue
+            try:
+                ip = ipaddress.ip_address(parts[0])
+            except ValueError:
+                continue
+            if ip.version == 4 and ip.is_global:
+                out.append(str(ip))
+        return out
+
+    probe = {}
+    for list_id in sources:
+        r = select([list_id], with_key=(list_id == "abuseipdb"))
+        expect(f"{list_id}: selected alone (options saved)", json.loads(r["body"]).get("type") == "create_entry", r["body"])
+        ok = wait_for(lambda: len(listed_v4(list_id)) >= 500, timeout=180, step=5)
+        expect(f"{list_id}: downloaded and stored", ok)
+        others = set().union(*(set(listed_v4(o)) for o in sources if o != list_id and list_file(o)))
+        candidates = [ip for ip in listed_v4(list_id) if ip not in others]
+        ip = candidates[0] if candidates else None
+        expect(f"{list_id}: found an address only on this list", ip is not None)
+        if ip is None:
+            continue
+        probe[list_id] = ip
+        r = client("GET", "/api/", xff=ip, bearer=nl_access)
+        expect(f"{list_id}: listed address blocked (403, generic)", r["status"] == 403 and "Access denied." in r["body"], r)
+        time.sleep(11)
+        st = json.loads(host("GET", "/api/states/sensor.ha_firewall_blocked_today", bearer=access)["body"])
+        expect(f"{list_id}: blocked by rule threat_list", st.get("attributes", {}).get("last_rule") == "threat_list", st.get("attributes"))
+
+    # Switch-off check isolated from the country filter: both off, then the probe must pass.
+    if probe:
+        last_id, ip = list(probe.items())[-1]
+        host("POST", "/api/services/switch/turn_off", "json", {"entity_id": "switch.ha_firewall_country_filter"}, bearer=access)
+        r = client("GET", "/api/", xff=ip, bearer=nl_access)
+        expect(f"{last_id}: still blocked with the country filter off (list row)", r["status"] == 403, r)
+        host("POST", "/api/services/switch/turn_off", "json", {"entity_id": "switch.ha_firewall_threat_lists"}, bearer=access)
+        r = client("GET", "/api/", xff=ip, bearer=nl_access)
+        expect("threat lists off: listed address allowed", r["status"] == 200, r)
+        host("POST", "/api/services/switch/turn_on", "json", {"entity_id": "switch.ha_firewall_threat_lists"}, bearer=access)
+        host("POST", "/api/services/switch/turn_on", "json", {"entity_id": "switch.ha_firewall_country_filter"}, bearer=access)
+    select([])  # deselect: nothing more is downloaded
+
     # --- log hygiene ---
     logtxt = subprocess.run(["docker", "logs", "hafw-e2e-ha"], capture_output=True, text=True)
     full = logtxt.stdout + logtxt.stderr
     uid = unlock_path.rsplit("/", 1)[-1]
     expect("HA log contains no unlock id / TOTP secret", uid not in full and secret not in full, "")
+    if ABUSE_KEY:
+        expect("HA log contains no AbuseIPDB key", ABUSE_KEY not in full, "")
+        expect("e2e request log contains no AbuseIPDB key", all(ABUSE_KEY not in line for line in LOG), "")
     expect("HA log has no tracebacks from ha_firewall", "Traceback" not in full or "ha_firewall" not in full.split("Traceback", 1)[1][:3000], "")
     errs = [l for l in full.splitlines() if "ha_firewall" in l and ("ERROR" in l or "WARNING" in l)]
     LOG.append("ha_firewall log lines (redacted):\n" + red("\n".join(errs[:40])))
