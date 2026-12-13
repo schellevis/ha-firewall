@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 — 2026-12-13
 
 - New **tripwire and jail** (`switch.ha_firewall_tripwire`, default off). Two requests within 10 minutes for paths Home Assistant never serves (for example `/.env`, `/.git/HEAD`, `*.php`, `wp-*`) jail the client for `jail_days` days (new option, default 30, 0 = permanent); IPv6 per /64. Local, trusted, unlocked and non-global clients are never jailed, and cross-site requests (`Sec-Fetch-Site`) are not counted. Jail entries survive restarts. A TOTP unlock releases the address; new admin services `ha_firewall.jail_list` and `ha_firewall.jail_release`. New event `ha_firewall_jailed`. **Known risk:** a shared address (CGNAT, hotel Wi-Fi) is jailed for everyone behind it.
 - New opt-in **threat lists**: AbuseIPDB (own free API key), IPsum (`ipsum_min_score`, default 2) and blocklist.de. Nothing is downloaded until a list is selected in the options. A listed client gets the generic 403. New switch `switch.ha_firewall_threat_lists` (default on; it only matters once a list is selected). New Repairs issues `threat_list_unavailable`, `threat_list_stale` and `abuseipdb_key_invalid`. The AbuseIPDB key is stored in the integration options (and therefore in backups).
@@ -12,4 +12,5 @@
 - New switch `switch.ha_firewall_callbacks_bypass_country_filter` (default on): known machine-to-machine callback routes (`/api/webhook/<id>`, `/api/telegram_webhooks_<bot id>`, `/api/alexa`, `/api/alexa/smart_home`, `/api/alexa/flash_briefings/<id>`, `/api/google_assistant`, `/api/notify.html5/callback`) bypass the country filter only.
 - **Behaviour change:** after updating, foreign requests to these routes are no longer blocked by the country filter unless the switch is turned off.
 - New Repairs issue `compat_changed`: at startup HA Firewall checks the private Home Assistant / aiohttp internals the emergency unlock uses. When one is missing the unlock degrades (native ban accounting skipped, or a size-declared body required) instead of failing with HTTP 500; the firewall rules keep working.
+- The requirements `pyotp` and `PyQRCode` are now minimum versions (`>=`), so they follow Home Assistant. The integration is now MIT licensed.
 - The `geoip_unavailable` and `asn_database_unavailable` Repairs issues now appear only after a download attempt has completed, so they no longer flash during the first installation or startup.
