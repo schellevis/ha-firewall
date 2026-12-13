@@ -52,6 +52,7 @@ from custom_components.ha_firewall import build_safe_settings, build_settings
 from custom_components.ha_firewall.const import (
     CONF_ALLOWED_ASNS,
     CONF_ALLOWED_COUNTRIES,
+    CONF_JAIL_DAYS,
     CONF_LOG_BLOCKED,
     CONF_TOTP_SECRET,
     CONF_TRUSTED_NETWORKS,
@@ -3122,3 +3123,14 @@ async def test_unspecified_address_cannot_unlock(
     )
     assert resp.status == 404
     assert not hass.data[UNLOCK_MANAGER_KEY].is_unlocked(ip_address("0.0.0.0"))
+
+
+def test_build_settings_jail_days() -> None:
+    base = {CONF_ALLOWED_COUNTRIES: ["NL"], CONF_TRUSTED_NETWORKS: []}
+    assert build_settings(base).jail_days == 30
+    assert build_settings({**base, CONF_JAIL_DAYS: 0}).jail_days == 0
+    assert build_settings({**base, CONF_JAIL_DAYS: 99999}).jail_days == 3650
+    with pytest.raises(ValueError):
+        build_settings({**base, CONF_JAIL_DAYS: "x"})
+    assert build_safe_settings({**base, CONF_JAIL_DAYS: "x"}).jail_days == 30
+    assert build_safe_settings({**base, CONF_JAIL_DAYS: 7}).jail_days == 7

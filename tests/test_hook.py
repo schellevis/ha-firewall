@@ -26,6 +26,7 @@ from custom_components.ha_firewall.const import (
     BLOCK_EMIT_WINDOW,
     DOMAIN,
     EVENT_BLOCKED,
+    EVENT_JAILED,
     HOOK_INSTALLED_KEY,
 )
 from custom_components.ha_firewall.hook import hook_order_ok, install_hook
@@ -588,3 +589,124 @@ async def test_unidentified_client_block_record(env, hass: HomeAssistant) -> Non
     assert len(events) == 1
     assert events[0].data["ip"] == "unidentified via 10.0.0.1"
     assert hass.data[DOMAIN].stats.last_ip == "unidentified via 10.0.0.1"
+
+
+# --- tripwire and jail -------------------------------------------------------
+
+SCANNER = "34.77.83.204"
+DENIED = {"message": "Access denied."}
+
+
+@pytest.fixture
+async def jail_env(hass: HomeAssistant, hass_client_no_auth):
+    """Tripwire on; the scanner address is in an allowed country (NL)."""
+    await _setup_http(hass)
+    rt = _runtime(geoip=FakeGeoIP({SCANNER: "NL"}), tripwire=True)
+    hass.data[DOMAIN] = rt
+    _enable(hass)
+    assert install_hook(hass) is True
+    return rt, await hass_client_no_auth()
+
+
+async def test_first_tripwire_hit_blocks_but_does_not_jail(hass: HomeAssistant, jail_env) -> None:
+    rt, client = jail_env
+    resp = await client.get("/.env", headers=_xff(SCANNER))
+    assert resp.status == 403
+    assert "Access denied." in await resp.text()
+    assert rt.stats.last_rule == "tripwire"
+    assert (await client.get("/api/hafw_test", headers=_xff(SCANNER))).status == 200
+
+
+async def test_second_hit_jails_and_announces(hass: HomeAssistant, jail_env) -> None:
+    rt, client = jail_env
+    events = async_capture_events(hass, EVENT_JAILED)
+    with patch(
+        "custom_components.ha_firewall.hook.persistent_notification.async_create"
+    ) as notify:
+        await client.get("/.env", headers=_xff(SCANNER))
+        await client.get("/.git/HEAD", headers=_xff(SCANNER))
+        await hass.async_block_till_done()
+    assert len(events) == 1
+    data = events[0].data
+    assert data["ip"] == SCANNER and data["country"] == "NL"
+    assert data["category"] == "vcs" and data["until"] is not None
+    notify.assert_called_once()
+    assert notify.call_args.args[1] == (
+        f"{SCANNER} was jailed after repeated tripwire hits (vcs)."
+    )
+
+    resp = await client.get("/api/hafw_test", headers=_xff(SCANNER))
+    assert resp.status == 403
+    assert await resp.json() == DENIED
+    assert rt.stats.last_rule == "jailed"
+    # The unlock path stays reachable (no unlock view here: aiohttp's 404).
+    assert (
+        await client.get("/api/ha_firewall/unlock/abc", headers=_xff(SCANNER))
+    ).status != 403
+
+
+async def test_scoped_ipv6_notification_has_no_scope_text(hass: HomeAssistant, jail_env) -> None:
+    """An IPv6 scope id is client-chosen free text: never in the Markdown notification."""
+    _rt, client = jail_env
+    scoped = "2a01:4f8:1:2::1%[x](y)"
+    with patch(
+        "custom_components.ha_firewall.hook.persistent_notification.async_create"
+    ) as notify:
+        for _ in range(2):
+            assert (await client.get("/.env", headers=_xff(scoped))).status == 403
+    notify.assert_called_once()
+    assert notify.call_args.args[1] == (
+        "2a01:4f8:1:2::/64 was jailed after repeated tripwire hits (env)."
+    )
+
+
+async def test_jail_days_from_settings(hass: HomeAssistant, jail_env) -> None:
+    rt, client = jail_env
+    rt.settings = FirewallSettings(frozenset({"NL"}), (), 60, jail_days=0)
+    await client.get("/.env", headers=_xff(SCANNER))
+    await client.get("/.env", headers=_xff(SCANNER))
+    entry = rt.jail.get(ip_address(SCANNER))
+    assert entry is not None and entry.until is None
+
+
+async def test_cross_site_hits_block_but_never_jail(hass: HomeAssistant, jail_env) -> None:
+    rt, client = jail_env
+    for _ in range(3):
+        resp = await client.get(
+            "/.env", headers={**_xff(SCANNER), "Sec-Fetch-Site": "cross-site"}
+        )
+        assert resp.status == 403
+    assert rt.jail.contains(ip_address(SCANNER)) is False
+    for site in ("none", "same-origin"):
+        await client.get("/.env", headers={**_xff(SCANNER), "Sec-Fetch-Site": site})
+    assert rt.jail.contains(ip_address(SCANNER)) is True
+
+
+async def test_tripwire_off_lets_the_path_through(hass: HomeAssistant, jail_env) -> None:
+    rt, client = jail_env
+    rt.tripwire = False
+    assert (await client.get("/.env", headers=_xff(SCANNER))).status != 403
+    rt.jail.hit(ip_address(SCANNER), category="env", country=None, days=30, now=dt_util.utcnow())
+    rt.jail.hit(ip_address(SCANNER), category="env", country=None, days=30, now=dt_util.utcnow())
+    assert (await client.get("/api/hafw_test", headers=_xff(SCANNER))).status == 200
+
+
+async def test_failing_hit_never_allows(hass: HomeAssistant, jail_env, caplog) -> None:
+    rt, client = jail_env
+    with patch.object(rt.jail, "hit", side_effect=RuntimeError("boom")):
+        resp = await client.get("/.env", headers=_xff(SCANNER))
+    assert resp.status == 403
+    assert "recording a tripwire hit failed" in caplog.text
+
+
+async def test_jail_announcement_respects_the_budget(hass: HomeAssistant, jail_env) -> None:
+    rt, client = jail_env
+    events = async_capture_events(hass, EVENT_JAILED)
+    now = dt_util.utcnow()
+    rt.stats.emit_window_start = now
+    rt.stats.emit_count = BLOCK_EMIT_LIMIT
+    await client.get("/.env", headers=_xff(SCANNER))
+    await client.get("/.env", headers=_xff(SCANNER))
+    await hass.async_block_till_done()
+    assert rt.jail.contains(ip_address(SCANNER)) is True
+    assert events == []

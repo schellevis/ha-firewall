@@ -22,6 +22,11 @@ ALLOWED_METHODS = frozenset(
     {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
 )
 ALLOW_HEADER = "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS"
+EVENT_JAILED = "ha_firewall_jailed"
+NOTIFICATION_JAIL = "ha_firewall_jail"
+CONF_JAIL_DAYS = "jail_days"
+DEFAULT_JAIL_DAYS = 30
+MAX_JAIL_DAYS = 3650  # 0 = permanent
 EVENT_BLOCKED = "ha_firewall_blocked"
 EVENT_UNLOCKED = "ha_firewall_unlocked"
 ISSUE_THRESHOLD = "login_attempts_threshold_disabled"

@@ -3,18 +3,35 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from datetime import datetime
 from html import escape
 import logging
 
 from aiohttp import hdrs, web, web_app
+from homeassistant.components import persistent_notification
 from homeassistant.components.http.const import is_supervisor_unix_socket_request
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
 
 from .blocklog import format_line
-from .const import ALLOW_HEADER, EVENT_BLOCKED, HOOK_INSTALLED_KEY
-from .rules import Rule, decide, parse_ip, resolve_client, sanitize
-from .runtime import active
+from .const import (
+    ALLOW_HEADER,
+    EVENT_BLOCKED,
+    EVENT_JAILED,
+    HOOK_INSTALLED_KEY,
+    NOTIFICATION_JAIL,
+)
+from .rules import (
+    IPAddress,
+    Rule,
+    decide,
+    parse_ip,
+    resolve_client,
+    sanitize,
+    source_key,
+    tripwire_category,
+)
+from .runtime import FirewallRuntime, active
 from .unlock import UNLOCK_MANAGER_KEY, forwarded_for
 
 _LOGGER = logging.getLogger(__name__)
@@ -29,6 +46,8 @@ MESSAGES = {
     Rule.LOGIN: "Login is only possible from your home network.",
     Rule.COUNTRY: "Access from your location is not allowed.",
     Rule.METHOD: "Method not allowed.",
+    Rule.JAILED: "Access denied.",
+    Rule.TRIPWIRE: "Access denied.",
 }
 
 _HTML = (
@@ -67,6 +86,63 @@ def _never_unlocked(_ip: object) -> bool:
     return False
 
 
+def _cross_site(request: web.Request) -> bool:
+    """A browser fetch started by another site (a lure in a page or mail)."""
+    site = request.headers.get("Sec-Fetch-Site")
+    return site is not None and site not in ("none", "same-origin")
+
+
+def _jail_hit(
+    hass: HomeAssistant,
+    rt: FirewallRuntime,
+    request: web.Request,
+    client: IPAddress,
+    ip_str: str,
+    country: str | None,
+    now: datetime,
+) -> None:
+    """Count a tripwire hit; announce a new jail entry. Never raises.
+
+    Runs after the 403 is decided, so a failure here never allows a request.
+    The announcement carries the category, never the attacker's path.
+    """
+    try:
+        category = tripwire_category(request.path) or "other"
+        entry = rt.jail.hit(
+            client,
+            category=category,
+            country=country,
+            days=rt.settings.jail_days,
+            now=now,
+            cross_site=_cross_site(request),
+        )
+        if entry is None or not rt.stats.take_emit_budget(now):
+            return
+        until = entry.until.isoformat() if entry.until is not None else None
+        _LOGGER.warning(
+            "HA Firewall: jailed %s (%s) after repeated tripwire hits (%s) until %s",
+            ip_str,
+            country,
+            category,
+            until or "permanent",
+        )
+        hass.bus.async_fire(
+            EVENT_JAILED,
+            {"ip": ip_str, "country": country, "category": category, "until": until},
+        )
+        persistent_notification.async_create(
+            hass,
+            # Canonical jail key (no client-chosen IPv6 scope text, which is
+            # printable and would reach Markdown) and the fixed category only.
+            f"{source_key(client)} was jailed after repeated tripwire hits "
+            f"({category}).",
+            "HA Firewall: address jailed",
+            NOTIFICATION_JAIL,
+        )
+    except Exception:  # noqa: BLE001 - the 403 stands regardless
+        _LOGGER.exception("HA Firewall: recording a tripwire hit failed")
+
+
 def _build_middleware(hass: HomeAssistant) -> Callable[..., Awaitable[web.StreamResponse]]:
     """Create the firewall middleware bound to hass."""
 
@@ -101,6 +177,8 @@ def _build_middleware(hass: HomeAssistant) -> Callable[..., Awaitable[web.Stream
             ),
             allowed_asns=s.allowed_asns,
             forwarded_for=xff,
+            tripwire=rt.tripwire,
+            is_jailed=rt.jail.contains,
         )
         if decision.allowed:
             return await handler(request)
@@ -152,6 +230,8 @@ def _build_middleware(hass: HomeAssistant) -> Callable[..., Awaitable[web.Stream
                     "individually (rate limit); see the blocked-today sensor",
                     suppressed,
                 )
+        if rule is Rule.TRIPWIRE and client is not None:
+            _jail_hit(hass, rt, request, client, ip_str, country, now)
         return _block_response(request, rule)
 
     return firewall_middleware

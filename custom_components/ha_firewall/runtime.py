@@ -25,15 +25,24 @@ from .const import (
     BLOCK_LOG_INTERVAL,
     CONF_ALLOWED_ASNS,
     CONF_ALLOWED_COUNTRIES,
+    CONF_JAIL_DAYS,
     CONF_TRUSTED_NETWORKS,
     CONF_UNLOCK_MINUTES,
     DEFAULT_ALLOWED_ASNS,
     DEFAULT_ALLOWED_COUNTRIES,
+    DEFAULT_JAIL_DAYS,
     DEFAULT_TRUSTED_NETWORKS,
     DEFAULT_UNLOCK_MINUTES,
     DOMAIN,
 )
-from .rules import IPNetwork, clamp_minutes, parse_asns, parse_networks
+from .jail import Jail
+from .rules import (
+    IPNetwork,
+    clamp_jail_days,
+    clamp_minutes,
+    parse_asns,
+    parse_networks,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -48,6 +57,7 @@ class FirewallSettings:
     trusted: tuple[IPNetwork, ...]
     unlock_minutes: int
     allowed_asns: frozenset[int] = frozenset()
+    jail_days: int = DEFAULT_JAIL_DAYS
 
 
 @dataclass
@@ -117,7 +127,7 @@ class BlockStats:
         key = (ip, rule)
         emit = key not in last_logged
         if emit:
-            emit = self._take_emit_budget(now)
+            emit = self.take_emit_budget(now)
         if emit:
             last_logged[key] = now
             while len(last_logged) > MAX_TRACKED_BLOCKS:
@@ -127,8 +137,8 @@ class BlockStats:
             listener()
         return emit
 
-    def _take_emit_budget(self, now: datetime) -> bool:
-        """Consume one unit of the global emission budget (fixed window)."""
+    def take_emit_budget(self, now: datetime) -> bool:
+        """Consume one unit of the global emission budget (fixed window); also used for jail announcements."""
         start = self.emit_window_start
         if start is None or not start <= now < start + BLOCK_EMIT_WINDOW:
             self.emit_window_start = now
@@ -184,6 +194,7 @@ def build_settings(options: Mapping[str, Any]) -> FirewallSettings:
         allowed_asns=frozenset(
             parse_asns(options.get(CONF_ALLOWED_ASNS, DEFAULT_ALLOWED_ASNS))
         ),
+        jail_days=clamp_jail_days(options.get(CONF_JAIL_DAYS, DEFAULT_JAIL_DAYS)),
     )
 
 
@@ -242,11 +253,16 @@ def build_safe_settings(options: Mapping[str, Any]) -> FirewallSettings:
                 asns.update(parse_asns([value]))
             except Exception:  # noqa: BLE001 - drop one unusable AS
                 continue
+    try:
+        jail_days = clamp_jail_days(getter(CONF_JAIL_DAYS, DEFAULT_JAIL_DAYS))
+    except Exception:  # noqa: BLE001 - fallback: the default duration
+        jail_days = DEFAULT_JAIL_DAYS
     return FirewallSettings(
         countries,
         tuple(trusted),
         minutes,
         frozenset(asns),
+        jail_days=jail_days,
     )
 
 
@@ -271,9 +287,13 @@ class FirewallRuntime:
     login_lock: bool = True
     country_filter: bool = True
     method_filter: bool = True
+    # Gates the jail and tripwire rows (adding and blocking). Off by default.
+    tripwire: bool = False
     # Opt-in (switch): write every blocked request to the block log file.
     log_blocked: bool = False
     stats: BlockStats = field(default_factory=BlockStats)
+    # Process-wide jail; `_create_state` passes one backed by a Store.
+    jail: Jail = field(default_factory=Jail)
     hook_installed: bool = False
     # The sensor restored the persisted count in this lifetime.
     stats_restored: bool = False
@@ -292,10 +312,11 @@ class FirewallRuntime:
             self.block_log.stop()
 
     def reset_flags(self) -> None:
-        """Rule switches on, block log off (a new lifetime's defaults)."""
+        """Rule switches on, tripwire and block log off (a new lifetime's defaults)."""
         self.login_lock = True
         self.country_filter = True
         self.method_filter = True
+        self.tripwire = False
         self.log_blocked = False
 
 

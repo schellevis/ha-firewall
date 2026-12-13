@@ -22,6 +22,7 @@ from .const import (
     LOGIN_PATH_PREFIXES,
     LOGIN_PATHS_EXACT,
     MAX_ASN,
+    MAX_JAIL_DAYS,
     MAX_UNLOCK_MINUTES,
     MIN_ASN,
     MIN_UNLOCK_MINUTES,
@@ -159,6 +160,20 @@ def clamp_minutes(value: object) -> int:
     except (TypeError, ValueError) as err:
         raise ValueError(f"invalid unlock minutes {value!r}") from err
     return max(MIN_UNLOCK_MINUTES, min(MAX_UNLOCK_MINUTES, minutes))
+
+
+def clamp_jail_days(value: object) -> int:
+    """Return whole jail days within 0..MAX_JAIL_DAYS (0 = permanent).
+
+    Raises ValueError for anything that is not a number (booleans included).
+    """
+    if isinstance(value, bool):
+        raise ValueError(f"invalid jail days {value!r}")
+    try:
+        days = int(value)  # type: ignore[call-overload]
+    except (TypeError, ValueError, OverflowError) as err:
+        raise ValueError(f"invalid jail days {value!r}") from err
+    return max(0, min(MAX_JAIL_DAYS, days))
 
 
 def parse_networks(values: Iterable[str]) -> list[IPNetwork]:

@@ -10,6 +10,7 @@ from custom_components.ha_firewall.rules import (
     Decision,
     Rule,
     check,
+    clamp_jail_days,
     decide,
     format_asn,
     is_login_path,
@@ -903,3 +904,17 @@ def test_check_never_looks_up_non_global_clients() -> None:
         is_jailed=_never,
     )
     assert result.jailed is False
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(30, 30), (0, 0), (-5, 0), (99999, 3650), (7.0, 7), ("12", 12)],
+)
+def test_clamp_jail_days(value: object, expected: int) -> None:
+    assert clamp_jail_days(value) == expected
+
+
+@pytest.mark.parametrize("value", [None, "x", True, float("inf")])
+def test_clamp_jail_days_invalid(value: object) -> None:
+    with pytest.raises(ValueError):
+        clamp_jail_days(value)
