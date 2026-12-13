@@ -17,15 +17,40 @@ CONF_ENROLLED_COUNTER = "enrolled_counter"
 UNLOCK_PATH_PREFIX = "/api/ha_firewall/unlock/"
 LOGIN_PATHS_EXACT = frozenset({"/auth/authorize", "/auth/login_flow", "/auth/providers"})
 LOGIN_PATH_PREFIXES = ("/auth/login_flow/",)
+# Machine-to-machine callback routes of core integrations (verified against
+# HA 2026.11.3). The callback-exemption switch lets them bypass the country
+# filter only; each route authenticates its caller itself.
+CALLBACK_PATHS_EXACT = frozenset(
+    {
+        "/api/alexa",
+        "/api/alexa/smart_home",
+        "/api/google_assistant",
+        "/api/notify.html5/callback",
+    }
+)
+# Prefix routes: the remainder must be exactly one non-empty path segment.
+CALLBACK_PATH_PREFIXES = ("/api/webhook/", "/api/alexa/flash_briefings/")
+# Telegram registers `/api/telegram_webhooks_<bot id>` (telegram_bot/webhooks.py
+# `_get_webhook_url`: f"{TELEGRAM_WEBHOOK_URL}_{bot.id}"); the remainder is the
+# numeric bot id.
+TELEGRAM_CALLBACK_PREFIX = "/api/telegram_webhooks_"
 # Methods every Home Assistant view registers. Order is the Allow header.
 ALLOWED_METHODS = frozenset(
     {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
 )
 ALLOW_HEADER = "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS"
+EVENT_JAILED = "ha_firewall_jailed"
+SERVICE_JAIL_RELEASE = "jail_release"
+SERVICE_JAIL_LIST = "jail_list"
+NOTIFICATION_JAIL = "ha_firewall_jail"
+CONF_JAIL_DAYS = "jail_days"
+DEFAULT_JAIL_DAYS = 30
+MAX_JAIL_DAYS = 3650  # 0 = permanent
 EVENT_BLOCKED = "ha_firewall_blocked"
 EVENT_UNLOCKED = "ha_firewall_unlocked"
 ISSUE_THRESHOLD = "login_attempts_threshold_disabled"
 ISSUE_HOOK = "hook_failed"
+ISSUE_COMPAT = "compat_changed"
 ISSUE_GEOIP = "geoip_unavailable"
 GEOIP_DIR = "ha_firewall"
 GEOIP_FILE = "dbip-country-lite.mmdb"
@@ -78,3 +103,21 @@ HOSTING_ASNS: dict[int, str] = {
     213230: "Hetzner",
     396982: "Google Cloud",
 }
+
+# Threat-intel lists (phase 2)
+CONF_THREAT_LISTS = "threat_lists"
+CONF_ABUSEIPDB_KEY = "abuseipdb_key"
+CONF_IPSUM_MIN_SCORE = "ipsum_min_score"
+DEFAULT_IPSUM_MIN_SCORE = 2
+MIN_IPSUM_SCORE = 1
+MAX_IPSUM_SCORE = 8
+ISSUE_THREAT_LIST_UNAVAILABLE = "threat_list_unavailable"
+ISSUE_THREAT_LIST_STALE = "threat_list_stale"
+ISSUE_ABUSEIPDB_KEY = "abuseipdb_key_invalid"
+
+# Front door (phase 3): path-independent rules on the Nabu Casa connector.
+CONF_FRONT_DOOR_COUNTRY = "front_door_country"
+DEFAULT_FRONT_DOOR_COUNTRY = False
+ISSUE_FRONT_DOOR_UNAVAILABLE = "front_door_unavailable"
+# HA cloud's DISPATCHER_REMOTE_UPDATE, pinned by the contract test.
+SIGNAL_CLOUD_REMOTE_UPDATE = "cloud_remote_update"

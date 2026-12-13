@@ -13,6 +13,7 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
 from . import FirewallConfigEntry, device_info
+from .frontdoor import async_reconcile
 from .runtime import FirewallRuntime, active
 
 
@@ -31,6 +32,18 @@ async def async_setup_entry(
             ),
             FirewallSwitch(
                 entry, runtime, "method_filter", "method_filter", "mdi:filter-remove"
+            ),
+            FirewallSwitch(
+                entry, runtime, "callback_exemption", "callback_exemption", "mdi:webhook"
+            ),
+            FirewallSwitch(
+                entry, runtime, "tripwire", "tripwire", "mdi:alarm-light-outline"
+            ),
+            FirewallSwitch(
+                entry, runtime, "threat_lists", "threat_lists", "mdi:shield-search"
+            ),
+            FrontDoorSwitch(
+                entry, runtime, "front_door", "front_door", "mdi:door-closed-lock"
             ),
             BlockLogSwitch(
                 entry, runtime, "log_blocked", "log_blocked", "mdi:text-box-outline"
@@ -141,3 +154,17 @@ class BlockLogSwitch(FirewallSwitch):
             return
         super()._set(value)
         self._runtime.sync_block_log()
+
+
+class FrontDoorSwitch(FirewallSwitch):
+    """Switch for the Nabu Casa front door (off by default).
+
+    Reconciles the connector when the flag changes. A detached entity must not.
+    """
+
+    def _set(self, value: bool) -> None:
+        """Write the flag and reconcile while this entity is the live one."""
+        if not self._attached or active(self.hass) is None:
+            return
+        super()._set(value)
+        async_reconcile(self.hass)

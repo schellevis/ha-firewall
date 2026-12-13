@@ -1,6 +1,8 @@
 # Runs INSIDE the client container: python client_req.py METHOD URL [json|form] [body] [xff] [bearer]
 import sys, json, urllib.request, urllib.parse, urllib.error
 method, url, kind, body, xff, bearer = (sys.argv[1:] + [""] * 6)[:6]
+if body == "-":
+    body = sys.stdin.read()
 data = None; headers = {}
 if kind == "json" and body:
     data = body.encode(); headers["Content-Type"] = "application/json"

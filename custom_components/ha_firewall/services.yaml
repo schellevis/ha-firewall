@@ -1,0 +1,10 @@
+jail_release:
+  fields:
+    ip:
+      example: "203.0.113.5"
+      selector:
+        text:
+    all:
+      selector:
+        boolean:
+jail_list:

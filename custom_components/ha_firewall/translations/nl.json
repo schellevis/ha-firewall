@@ -8,10 +8,14 @@
           "allowed_countries": "Toegestane landen",
           "allowed_asns": "Netwerken (AS-nummers) die het landenfilter omzeilen",
           "trusted_networks": "Vertrouwde netwerken (IP of CIDR)",
-          "unlock_minutes": "Duur nood-release (minuten)"
+          "unlock_minutes": "Duur nood-release (minuten)",
+          "jail_days": "Duur van de gevangenis (dagen)",
+          "front_door_country": "Landenfilter ook toepassen bij de Nabu Casa-voordeur"
         },
         "data_description": {
-          "allowed_asns": "Bijvoorbeeld AS1136 voor je mobiele provider. Adressen in deze netwerken komen door het landenfilter, ook wanneer hun locatie verkeerd is; de aanmeldpagina blijft voor hen geblokkeerd. Vermijd cloud- en hostingnetwerken."
+          "allowed_asns": "Bijvoorbeeld AS1136 voor je mobiele provider. Adressen in deze netwerken komen door het landenfilter, ook wanneer hun locatie verkeerd is; de aanmeldpagina blijft voor hen geblokkeerd. Vermijd cloud- en hostingnetwerken.",
+          "jail_days": "Hoe lang een adres opgesloten blijft na herhaalde verzoeken om paden die Home Assistant nooit aanbiedt (alleen als de schakelaar Struikeldraad aan staat). 0 = permanent. Een wijziging geldt alleen voor nieuwe opsluitingen.",
+          "front_door_country": "Blokkeert Remote UI-verbindingen uit niet-toegestane landen vóór de TLS-handshake van Home Assistant. Let op: vanuit het buitenland is de ontgrendelpagina dan niet bereikbaar via Nabu Casa; gebruik een directe verbinding of een ander netwerk."
         }
       },
       "totp": {
@@ -38,6 +42,7 @@
         "title": "Opties voor HA Firewall",
         "menu_options": {
           "settings": "Instellingen",
+          "threat_lists": "Dreigingslijsten",
           "check_connection": "Mijn verbinding controleren",
           "reset_unlock": "Nood-release opnieuw instellen"
         }
@@ -48,15 +53,31 @@
           "allowed_countries": "Toegestane landen",
           "allowed_asns": "Netwerken (AS-nummers) die het landenfilter omzeilen",
           "trusted_networks": "Vertrouwde netwerken (IP of CIDR)",
-          "unlock_minutes": "Duur nood-release (minuten)"
+          "unlock_minutes": "Duur nood-release (minuten)",
+          "jail_days": "Duur van de gevangenis (dagen)",
+          "front_door_country": "Landenfilter ook toepassen bij de Nabu Casa-voordeur"
         },
         "data_description": {
-          "allowed_asns": "Bijvoorbeeld AS1136 voor je mobiele provider. Adressen in deze netwerken komen door het landenfilter, ook wanneer hun locatie verkeerd is; de aanmeldpagina blijft voor hen geblokkeerd. Vermijd cloud- en hostingnetwerken."
+          "allowed_asns": "Bijvoorbeeld AS1136 voor je mobiele provider. Adressen in deze netwerken komen door het landenfilter, ook wanneer hun locatie verkeerd is; de aanmeldpagina blijft voor hen geblokkeerd. Vermijd cloud- en hostingnetwerken.",
+          "jail_days": "Hoe lang een adres opgesloten blijft na herhaalde verzoeken om paden die Home Assistant nooit aanbiedt (alleen als de schakelaar Struikeldraad aan staat). 0 = permanent. Een wijziging geldt alleen voor nieuwe opsluitingen.",
+          "front_door_country": "Blokkeert Remote UI-verbindingen uit niet-toegestane landen vóór de TLS-handshake van Home Assistant. Let op: vanuit het buitenland is de ontgrendelpagina dan niet bereikbaar via Nabu Casa; gebruik een directe verbinding of een ander netwerk."
+        }
+      },
+      "threat_lists": {
+        "title": "Dreigingslijsten",
+        "description": "Optionele gedownloade lijsten met recent gemelde aanvallende adressen. Een adres op een lijst krijgt een 403, behalve vanuit je lokale of vertrouwde netwerken en zolang het ontgrendeld is. Er wordt niets gedownload tot je een lijst kiest. Lijsten vangen recent gemelde aanvallers; scanners die van cloudadres wisselen vang je beter met de schakelaar Struikeldraad (gevangenis). AbuseIPDB heeft je eigen gratis API-sleutel nodig (abuseipdb.com → Account → API); die wordt in de configuratie van Home Assistant bewaard en alleen naar AbuseIPDB gestuurd.",
+        "data": {
+          "threat_lists": "Lijsten",
+          "abuseipdb_key": "AbuseIPDB API-sleutel (leeg laten om de huidige te houden)",
+          "ipsum_min_score": "Minimale IPsum-score"
+        },
+        "data_description": {
+          "ipsum_min_score": "Op hoeveel onafhankelijke blokkeerlijsten een adres moet staan. 2 is de standaard; 1 is agressief (ongeveer vier keer zoveel adressen, meer onterechte blokkades)."
         }
       },
       "check_connection": {
         "title": "Mijn verbinding controleren",
-        "description": "Wat de firewall ziet en beslist voor de browser die je nu gebruikt. Er wordt niets gewijzigd.\n\n**IP-adres:** `{ip}`\n**Land:** {country} (database: {geoip}; toegestaan: {allowed})\n**Netwerk:** {asn} (AS-database: {asn_db}; op de AS-allowlist: {asn_allowed})\n\nLokaal netwerk: {local}\nVertrouwd netwerk: {trusted}\nTijdelijk ontgrendeld: {unlocked}\n\nLogin-lock aan: {login_lock}\nLandenfilter aan: {country_filter}\n\n**Loginpagina bereikbaar vanaf hier:** {login_result}\n**Rest van Home Assistant bereikbaar vanaf hier:** {access_result}\n\nLand — betekent dat de database dit adres niet kent (bijvoorbeeld Tailscale/CGNAT 100.64.0.0/10 of een VPN- of eigen Docker-subnet). Is dit je eigen netwerk en wordt het geblokkeerd, voeg het dan toe aan de vertrouwde netwerken onder Instellingen. Het IP-adres is het adres dat Home Assistant ziet: achter een reverse proxy of Docker-portmapping kan dat de proxy zijn, niet jij. Netwerk — betekent dat de AS onbekend is of de AS-database niet geladen is; deze wordt alleen gedownload zolang de AS-allowlist niet leeg is. Zoek het AS-nummer van je provider op met een whois/ASN-lookupdienst terwijl je via die provider verbonden bent."
+        "description": "Wat de firewall ziet en beslist voor de browser die je nu gebruikt. Er wordt niets gewijzigd.\n\n**IP-adres:** `{ip}`\n**Land:** {country} (database: {geoip}; toegestaan: {allowed})\n**Netwerk:** {asn} (AS-database: {asn_db}; op de AS-allowlist: {asn_allowed})\n\nLokaal netwerk: {local}\nVertrouwd netwerk: {trusted}\nTijdelijk ontgrendeld: {unlocked}\nVia Nabu Casa Remote UI: {remote_ui}\n\nLogin-lock aan: {login_lock}\nLandenfilter aan: {country_filter}\nStruikeldraad aan: {tripwire}\nOpgesloten: {jailed} (categorie {jail_category}, sinds {jail_since}, tot {jail_until})\nDreigingslijsten aan: {threat_lists}\nOp lijsten: {listed}\n\n**Loginpagina bereikbaar vanaf hier:** {login_result}\n**Rest van Home Assistant bereikbaar vanaf hier:** {access_result}\n\nLand — betekent dat de database dit adres niet kent (bijvoorbeeld Tailscale/CGNAT 100.64.0.0/10 of een VPN- of eigen Docker-subnet). Is dit je eigen netwerk en wordt het geblokkeerd, voeg het dan toe aan de vertrouwde netwerken onder Instellingen. Het IP-adres is het adres dat Home Assistant ziet: achter een reverse proxy of Docker-portmapping kan dat de proxy zijn, niet jij. Netwerk — betekent dat de AS onbekend is of de AS-database niet geladen is; deze wordt alleen gedownload zolang de AS-allowlist niet leeg is. Zoek het AS-nummer van je provider op met een whois/ASN-lookupdienst terwijl je via die provider verbonden bent."
       },
       "reset_unlock": {
         "title": "Nood-release opnieuw instellen",
@@ -70,7 +91,10 @@
       "invalid_network": "Een van de vertrouwde netwerken is geen geldig IP-adres of CIDR-netwerk.",
       "invalid_asn": "Een van de AS-nummers is niet geldig. Gebruik een nummer zoals 1136 of AS1136.",
       "no_countries": "Selecteer minstens één toegestaan land.",
-      "invalid_code": "Ongeldige code. Probeer het opnieuw."
+      "invalid_code": "Ongeldige code. Probeer het opnieuw.",
+      "abuseipdb_key_required": "Vul je AbuseIPDB API-sleutel in om de AbuseIPDB-lijst te gebruiken.",
+      "invalid_api_key": "AbuseIPDB weigerde deze API-sleutel.",
+      "abuseipdb_unreachable": "AbuseIPDB was niet bereikbaar om de sleutel te controleren. Probeer het later opnieuw."
     }
   },
   "entity": {
@@ -83,6 +107,18 @@
       },
       "method_filter": {
         "name": "Methodefilter"
+      },
+      "callback_exemption": {
+        "name": "Callbacks langs landfilter"
+      },
+      "tripwire": {
+        "name": "Struikeldraad"
+      },
+      "threat_lists": {
+        "name": "Dreigingslijsten"
+      },
+      "front_door": {
+        "name": "Voordeur"
       },
       "log_blocked": {
         "name": "Geblokkeerde verzoeken loggen"
@@ -103,6 +139,10 @@
       "title": "HA Firewall kon niet worden gekoppeld aan de webserver",
       "description": "De firewall kon niet worden gekoppeld aan de webserver en beschermt Home Assistant NIET. Controleer de logboeken en meld dit samen met het Home Assistant-versienummer."
     },
+    "compat_changed": {
+      "title": "HA Firewall heeft een update nodig voor deze Home Assistant-versie",
+      "description": "Home Assistant heeft interne onderdelen gewijzigd die de noodontgrendeling van HA Firewall gebruikt: {surfaces}. De firewallregels blijven werken. Afhankelijk van wat er is gewijzigd, tellen foute ontgrendelcodes mogelijk niet mee voor de eigen inlogban van Home Assistant (de eigen ontgrendellimieten van HA Firewall blijven gelden), of de ontgrendelpagina accepteert alleen formulieren die hun grootte opgeven. Werk HA Firewall bij."
+    },
     "geoip_unavailable": {
       "title": "Landendatabase van HA Firewall niet beschikbaar",
       "description": "De landendatabase kon niet worden geladen of gedownload. Het landenfilter blokkeert tijdelijk NIETS; de vergrendeling van het aanmeldscherm werkt nog steeds."
@@ -114,6 +154,59 @@
     "hosting_asn_allowed": {
       "title": "AS-allowlist van HA Firewall bevat hostingnetwerken",
       "description": "De AS-allowlist bevat cloud- of hostingnetwerken: {asns}. Iedereen die in deze netwerken een server huurt komt door het landenfilter (niet langs de login-lock). Verwijder ze onder Instellingen, tenzij je ze echt nodig hebt. Alleen bekende providers worden herkend; geen waarschuwing betekent niet dat een netwerk veilig is."
+    },
+    "threat_list_unavailable": {
+      "title": "HA Firewall-dreigingslijst niet beschikbaar",
+      "description": "Deze gekozen dreigingslijsten konden nog niet worden gedownload of gecontroleerd: {lists}. Zolang ze ontbreken blokkeren ze niets; de andere regels werken gewoon. Kijk in het logboek voor de reden (netwerk, grootte of formaat)."
+    },
+    "threat_list_stale": {
+      "title": "HA Firewall-dreigingslijst verouderd",
+      "description": "Deze dreigingslijsten zijn al meer dan drie dagen niet ververst: {lists}. Ze worden nog gebruikt, maar bevatten geen recente aanvallers meer."
+    },
+    "abuseipdb_key_invalid": {
+      "title": "HA Firewall: AbuseIPDB-sleutel geweigerd",
+      "description": "AbuseIPDB weigerde de API-sleutel. De AbuseIPDB-lijst wordt niet meer ververst tot je onder Configureren → Dreigingslijsten een geldige sleutel invult."
+    },
+    "front_door_unavailable": {
+      "title": "Voordeur kon niet koppelen",
+      "description": "De Remote UI-verbinding van Nabu Casa heeft een onverwachte interne structuur (waarschijnlijk na een update van Home Assistant Cloud), dus de voordeur is niet actief. De firewall beschermt nog steeds elk HTTP-verzoek. Zet de voordeurschakelaar uit om deze melding te sluiten en kijk of er een update van HA Firewall is."
+    }
+  },
+  "services": {
+    "jail_release": {
+      "name": "Vrijlaten uit gevangenis",
+      "description": "Haalt een adres (een IPv6-adres geeft zijn /64) of alle adressen uit de gevangenis van HA Firewall.",
+      "fields": {
+        "ip": {
+          "name": "IP-adres",
+          "description": "Adres dat vrijgelaten wordt."
+        },
+        "all": {
+          "name": "Alle",
+          "description": "Laat alle opgesloten adressen vrij."
+        }
+      }
+    },
+    "jail_list": {
+      "name": "Gevangenis tonen",
+      "description": "Geeft de adressen die nu in de gevangenis van HA Firewall zitten."
+    }
+  },
+  "exceptions": {
+    "not_active": {
+      "message": "HA Firewall is niet ingesteld of staat uit."
+    },
+    "invalid_ip": {
+      "message": "Geef één geldig IP-adres op, of zet alle aan."
+    }
+  },
+  "selector": {
+    "threat_list": {
+      "options": {
+        "abuseipdb": "AbuseIPDB (eigen API-sleutel, top 10.000)",
+        "blocklist_de": "blocklist.de (alle aanvallen, laatste 48 uur)",
+        "ipsum": "IPsum (bundeling van openbare blokkeerlijsten)"
+      }
     }
   }
 }

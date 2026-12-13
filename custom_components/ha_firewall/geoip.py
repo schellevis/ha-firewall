@@ -252,10 +252,16 @@ class GeoIPDatabase[T]:
         self._lock = asyncio.Lock()
         self._generation = 0
         self._corrupt_warned = False
+        self._update_attempted = False
 
     @property
     def loaded(self) -> bool:
         return self._reader is not None
+
+    @property
+    def update_attempted(self) -> bool:
+        """True once a download attempt completed since the last (re)start."""
+        return self._update_attempted
 
     @property
     def month(self) -> str | None:
@@ -334,10 +340,17 @@ class GeoIPDatabase[T]:
         return await self._owned(self._run_update(self._generation, now))
 
     async def _run_update(self, gen: int, now: datetime | None) -> bool:
-        async with self._lock:
-            if self._stale(gen):
-                return False
-            return await self._update_locked(gen, now)
+        try:
+            async with self._lock:
+                if self._stale(gen):
+                    return False
+                return await self._update_locked(gen, now)
+        finally:
+            # An attempt that completed (also failed or raised) lets the
+            # Repairs issue appear; one overtaken by close() does not count.
+            if not self._stale(gen):
+                self._update_attempted = True
+                self._notify()
 
     async def _update_locked(self, gen: int, now: datetime | None) -> bool:
         label = self._kind.label
@@ -463,6 +476,7 @@ class GeoIPDatabase[T]:
     def close(self) -> None:
         """Drop the reader; in-flight or queued work started before is void."""
         self._generation += 1
+        self._update_attempted = False
         if self._reader is not None:
             self._reader.close()
             self._reader = None

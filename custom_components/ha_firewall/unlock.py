@@ -11,7 +11,7 @@ import hashlib
 import hmac
 from html import escape
 from http import HTTPStatus
-from ipaddress import IPv4Address, IPv6Address, IPv6Network, ip_address
+from ipaddress import IPv4Address, IPv6Address, ip_address
 import logging
 import os
 import re
@@ -21,11 +21,6 @@ from typing import Any, Final
 from aiohttp import hdrs, web
 from homeassistant.components import persistent_notification
 from homeassistant.components.http import HomeAssistantView
-from homeassistant.components.http.ban import (
-    KEY_BAN_MANAGER,
-    KEY_FAILED_LOGIN_ATTEMPTS,
-    KEY_LOGIN_THRESHOLD,
-)
 from homeassistant.components.http.const import KEY_HASS
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
@@ -35,6 +30,7 @@ from homeassistant.util import dt as dt_util
 from homeassistant.util.json import load_json
 import pyotp
 
+from . import compat
 from .const import (
     EVENT_UNLOCKED,
     LIMIT_GLOBAL,
@@ -43,7 +39,15 @@ from .const import (
     LIMIT_WINDOW,
     MIN_UNLOCK_MINUTES,
 )
-from .rules import IPAddress, clamp_minutes, parse_ip, resolve_client
+from .rules import (
+    IPV6_SOURCE_PREFIX,  # noqa: F401 - re-exported
+    IPAddress,
+    Source,
+    clamp_minutes,
+    parse_ip,
+    resolve_client,
+    source_key,
+)
 from .runtime import active
 
 _LOGGER = logging.getLogger(__name__)
@@ -55,10 +59,12 @@ RECORD_VERSION = 1
 RECORD_MINOR_VERSION = 1
 TOTP_STEP = 30
 MAX_TRACKED_IPS = 10_000
-IPV6_SOURCE_PREFIX = 64  # one IPv6 "host" for the limiter
 
 NOTIFICATION_ID_BAN = "ip-ban"
 NOTIFICATION_ID_ATTACK = "ha_firewall_unlock_attack"
+
+# Set once per process when native ban accounting had to be skipped.
+_accounting_warned = False
 
 # Same limit HA applies to its own unauthenticated auth views.
 UNLOCK_MAX_BODY_SIZE: Final = 64 * 1024
@@ -72,8 +78,6 @@ def forwarded_for(request: web.Request) -> list[str]:
 
 _MISSING: Final = object()
 _SECRET_ID_RE = re.compile(r"[0-9a-f]{16}")
-
-type Source = IPv4Address | IPv6Network
 
 
 class UnlockResult(StrEnum):
@@ -173,11 +177,8 @@ async def async_write_fresh_record(
     )
 
 
-def limiter_source(ip: IPAddress) -> Source:
-    """Limiter bucket: an IPv4 address, or the /64 of an IPv6 address."""
-    if isinstance(ip, IPv6Address):
-        return IPv6Network((ip, IPV6_SOURCE_PREFIX), strict=False)
-    return ip
+# Limiter bucket: an IPv4 address, or the /64 of an IPv6 address.
+limiter_source = source_key
 
 
 def _grant_minutes(minutes: Any) -> int:
@@ -199,8 +200,10 @@ class UnlockManager:
         enrolled_counter: int,
         minutes_getter: Callable[[], int],
         country_getter: Callable[[IPAddress], str | None],
+        on_unlock: Callable[[IPAddress], None] | None = None,
     ) -> None:
         """Initialize the manager."""
+        self._on_unlock = on_unlock
         self._hass = hass
         self._unlock_id = unlock_id
         self._secret = totp_secret
@@ -426,6 +429,11 @@ class UnlockManager:
             self._purge_grants()
             self._grants[ip] = expiry
             self._deadlines[ip] = time.monotonic() + duration.total_seconds()
+            if self._on_unlock is not None:
+                try:
+                    self._on_unlock(ip)
+                except Exception:  # noqa: BLE001 - the grant stands
+                    _LOGGER.exception("HA Firewall: could not release an unlocked client")
             # The grant is committed: a failing notification must not turn it
             # into an error response.
             try:
@@ -476,6 +484,27 @@ def _native_forms(ip: IPAddress) -> tuple[IPAddress, ...]:
     return (ip,)
 
 
+def _native_accounting_usable(app: web.Application) -> bool:
+    """True when HA's ban accounting can be used; logs once when it cannot.
+
+    An IP ban that is disabled (keys resolved, no ban manager) is a normal
+    configuration and stays silent. A renamed symbol or a changed surface is a
+    compatibility problem: skip the accounting and say so once per process.
+    """
+    global _accounting_warned  # noqa: PLW0603
+    if compat.ban_disabled(app):
+        return False
+    if compat.native_accounting_ok(app):
+        return True
+    if not _accounting_warned:
+        _accounting_warned = True
+        _LOGGER.warning(
+            "HA Firewall: Home Assistant's ban accounting is not usable; failed "
+            "unlock attempts are not counted towards its ban"
+        )
+    return False
+
+
 async def async_count_native_failure(hass: HomeAssistant, request: web.Request) -> bool:
     """Count a failed attempt in HA's ban accounting (no URL log, no rDNS).
 
@@ -490,15 +519,18 @@ async def async_count_native_failure(hass: HomeAssistant, request: web.Request) 
         return False
     _LOGGER.warning("HA Firewall: failed unlock attempt from %s", ip)
     app = request.app
-    if KEY_BAN_MANAGER not in app or app[KEY_LOGIN_THRESHOLD] < 1:
+    if not _native_accounting_usable(app):
         return False
-    attempts = app[KEY_FAILED_LOGIN_ATTEMPTS]
+    threshold = app[compat.KEY_LOGIN_THRESHOLD]
+    if threshold < 1:
+        return False
+    attempts = app[compat.KEY_FAILED_LOGIN_ATTEMPTS]
     attempts[ip] += 1
     if is_hassio(hass) and str(ip) == get_supervisor_ip():
         return False
-    if attempts[ip] >= app[KEY_LOGIN_THRESHOLD]:
+    if attempts[ip] >= threshold:
         for form in _native_forms(ip):
-            await app[KEY_BAN_MANAGER].async_add_ban(form)
+            await app[compat.KEY_BAN_MANAGER].async_add_ban(form)
         _LOGGER.warning("HA Firewall: %s banned after too many failed attempts", ip)
         persistent_notification.async_create(
             hass,
@@ -513,9 +545,9 @@ async def async_count_native_failure(hass: HomeAssistant, request: web.Request) 
 def _reset_native_failures(request: web.Request, ip: IPAddress) -> None:
     """Reset HA's failed-attempt counter after a success (both spellings)."""
     app = request.app
-    if KEY_BAN_MANAGER not in app or app[KEY_LOGIN_THRESHOLD] < 1:
+    if not _native_accounting_usable(app) or app[compat.KEY_LOGIN_THRESHOLD] < 1:
         return
-    attempts = app[KEY_FAILED_LOGIN_ATTEMPTS]
+    attempts = app[compat.KEY_FAILED_LOGIN_ATTEMPTS]
     for form in (*_native_forms(ip), ip_address(request.remote)):  # type: ignore[arg-type]
         attempts.pop(form, None)
 
@@ -555,6 +587,17 @@ def _not_found() -> web.Response:
 def _too_many() -> web.Response:
     return _page(
         "<p>Too many attempts. Try again later.</p>", HTTPStatus.TOO_MANY_REQUESTS
+    )
+
+
+def _declared_small(request: web.Request) -> bool:
+    """True for an identity-encoded body with a known length within the limit."""
+    encoding = request.headers.get(hdrs.CONTENT_ENCODING, "").strip().lower()
+    length = request.content_length
+    return (
+        encoding in ("", "identity")
+        and length is not None
+        and length <= UNLOCK_MAX_BODY_SIZE
     )
 
 
@@ -611,7 +654,12 @@ class UnlockView(HomeAssistantView):
         # Cap the body here as well: HA applies `max_body_size` only from
         # 2026.11; on 2026.10.x the general 16 MiB limit would apply. This is
         # the same request attribute HA's own view wrapper sets.
-        request._client_max_size = UNLOCK_MAX_BODY_SIZE  # noqa: SLF001
+        if compat.body_limit_ok():
+            request._client_max_size = UNLOCK_MAX_BODY_SIZE  # noqa: SLF001
+        elif not _declared_small(request):
+            # aiohttp no longer honours the attribute: accept only an
+            # undecoded body of known, small size (before any accounting).
+            return _page("<p>Request too large.</p>", HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
         data = await request.post()
         code = data.get("code")
         if not isinstance(code, str):
