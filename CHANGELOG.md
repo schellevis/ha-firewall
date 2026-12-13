@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.1 — 2026-12-13
+
+- The front-door switch is now named "Nabu Casa gatekeeper" (Dutch: "Nabu Casa-poortwachter"). Its entity id stays `switch.ha_firewall_front_door`, also on new installs.
+- The callback switch is now named "Country filter ignores webhooks and assistants" (Dutch: "Landenfilter negeert webhooks en assistenten"). Its entity id stays `switch.ha_firewall_callbacks_bypass_country_filter`, also on new installs.
+
 ## 0.2.0 — 2026-12-13
 
 - New **tripwire and jail** (`switch.ha_firewall_tripwire`, default off). Two requests within 10 minutes for paths Home Assistant never serves (for example `/.env`, `/.git/HEAD`, `*.php`, `wp-*`) jail the client for `jail_days` days (new option, default 30, 0 = permanent); IPv6 per /64. Local, trusted, unlocked and non-global clients are never jailed, and cross-site requests (`Sec-Fetch-Site`) are not counted. Jail entries survive restarts. A TOTP unlock releases the address; new admin services `ha_firewall.jail_list` and `ha_firewall.jail_release`. New event `ha_firewall_jailed`. **Known risk:** a shared address (CGNAT, hotel Wi-Fi) is jailed for everyone behind it.

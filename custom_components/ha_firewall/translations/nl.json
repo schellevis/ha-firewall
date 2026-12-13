@@ -109,7 +109,7 @@
         "name": "Methodefilter"
       },
       "callback_exemption": {
-        "name": "Callbacks langs landfilter"
+        "name": "Landenfilter negeert webhooks en assistenten"
       },
       "tripwire": {
         "name": "Struikeldraad"
@@ -118,7 +118,7 @@
         "name": "Dreigingslijsten"
       },
       "front_door": {
-        "name": "Voordeur"
+        "name": "Nabu Casa-poortwachter"
       },
       "log_blocked": {
         "name": "Geblokkeerde verzoeken loggen"
