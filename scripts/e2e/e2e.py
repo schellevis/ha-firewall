@@ -34,8 +34,11 @@ def red(s: str) -> str:
     return s
 
 
-def sh(*args, check=True, stdin=None):
-    r = subprocess.run(args, capture_output=True, text=True, input=stdin)
+def sh(*args, check=True, stdin=None, env=None):
+    # env is merged over the parent environment (the Fernet key is passed this way,
+    # never as a docker `-e NAME=value` argument).
+    run_env = None if env is None else os.environ | env
+    r = subprocess.run(args, capture_output=True, text=True, input=stdin, env=run_env)
     if check and r.returncode:
         # Never include the argument tuple (it can carry tokens) or unredacted stderr.
         raise RuntimeError(f"command failed (exit {r.returncode}): {red(r.stderr)[:500]}")
@@ -90,27 +93,146 @@ def wait_for(fn, timeout=300, step=3):
 
 
 def cleanup():
-    sh("docker", "rm", "-f", "hafw-e2e-ha", "hafw-e2e-client", check=False)
+    sh("docker", "rm", "-f", "hafw-e2e-ha", "hafw-e2e-client", "hafw-e2e-snitun", check=False)
     sh("docker", "network", "rm", NET, check=False)
+    sh("docker", "network", "rm", "hafw-e2e-door", check=False)
+
+
+def _finish():
+    print("\n==== REQUEST LOG (redacted) ====")
+    print("\n".join(LOG))
+    failed = [n for n, ok, _ in RESULTS if not ok]
+    print(f"\n==== SUMMARY: {len(RESULTS) - len(failed)}/{len(RESULTS)} passed ====")
+    for n in failed:
+        print("FAILED:", n)
+    return 1 if failed else 0
+
+
+def frontdoor_gate(nl_ip, us_ip, fernet):
+    """Spec §4 prototype: real snitun, plain AccessList, no ha_firewall policy."""
+    versions = sh(
+        "docker", "exec", "hafw-e2e-ha", "python3", "-c",
+        "import importlib.metadata as m; print(m.version('snitun'), m.version('hass-nabucasa'))",
+    ).strip()
+    print(versions, flush=True)
+    LOG.append(f"image snitun hass-nabucasa: {versions}")
+    probe = (
+        "import inspect\n"
+        "try:\n"
+        "    from snitun.client.access_list import AccessListAction\n"
+        "    from snitun.server.run import SniTunServerSingle\n"
+        "except Exception as err:\n"
+        "    print('MISSING', type(err).__name__)\n"
+        "else:\n"
+        "    has = 'proxy_protocol' in inspect.signature(SniTunServerSingle).parameters\n"
+        "    print('OK' if has else 'MISSING proxy_protocol', AccessListAction.__name__)\n"
+    )
+    probed = sh("docker", "exec", "hafw-e2e-ha", "python3", "-c", probe).strip()
+    expect("image has AccessListAction and SniTunServerSingle.proxy_protocol", probed.startswith("OK"), probed)
+
+    sh("docker", "cp", os.path.join(HERE, "frontdoor", "tls_client.py"), "hafw-e2e-client:/e2e/tls_client.py")
+    ready = wait_for(lambda: host("GET", "/api/hafw_proto/whoami")["status"] == 200, timeout=60)
+    expect("hafw_proto whoami is served", ready)
+
+    # secret_body keeps the Fernet key off the docker exec argument list.
+    r = host("POST", "/api/hafw_proto/setup", "json",
+             {"server": "10.231.78.30", "port": 8443, "fernet": fernet, "mode": "gate", "denied": us_ip},
+             secret_body=True)
+    body = json.loads(r["body"]) if r["status"] == 200 else {}
+    expect("prototype setup connected", r["status"] == 200 and body.get("ok") is True, body)
+
+    def tls_call(src):
+        out = sh("docker", "exec", "hafw-e2e-client", "python", "/e2e/tls_client.py",
+                 "10.231.78.30", "8443", src, "hafw-proto.local", "/api/hafw_proto/whoami")
+        try:
+            res = json.loads(out)
+        except json.JSONDecodeError:
+            res = {"tls": False, "status": None, "body": "", "error": "JSONDecodeError"}
+        LOG.append(red(f"tls({src}) -> tls={res.get('tls')} status={res.get('status')} error={res.get('error')}"))
+        return res
+
+    def proto_stats(probe_ip=""):
+        path = "/api/hafw_proto/stats" + (f"?probe={probe_ip}" if probe_ip else "")
+        res = host("GET", path)
+        return json.loads(res["body"]) if res["status"] == 200 else {}
+
+    def allow_and_deny(label):
+        allowed = tls_call(nl_ip)
+        seen = {}
+        if allowed.get("body"):
+            try:
+                seen = json.loads(allowed["body"])
+            except json.JSONDecodeError:
+                seen = {}
+        expect(f"{label}: allowed reaches HA as the PROXY address",
+               allowed.get("tls") is True and allowed.get("status") == 200 and seen.get("remote") == nl_ip, allowed)
+        expect(f"{label}: X-Forwarded-For is ignored for the cloud request",
+               seen.get("xff") == "1.2.3.4" and seen.get("remote") != "1.2.3.4", seen)
+        f0 = proto_stats().get("factory_calls")
+        denied = tls_call(us_ip)
+        expect(f"{label}: denied connection never completes TLS",
+               denied.get("tls") is False and denied.get("status") is None, denied)
+        expect(f"{label}: denied connection did not call the protocol factory",
+               proto_stats().get("factory_calls") == f0, f0)
+
+    allow_and_deny("gate")
+    latency = proto_stats(nl_ip).get("latency_us")
+    LOG.append(f"latency_us={latency}")
+    expect("check_policy mean latency_us < 500", type(latency) in (int, float) and latency < 500, latency)
+    before_id = proto_stats().get("connector_id")
+    r = host("POST", "/api/hafw_proto/recreate", "json", {})
+    info = json.loads(r["body"]) if r["status"] == 200 else {}
+    expect("recreate installs a new connector",
+           r["status"] == 200 and info.get("ok") is True and info.get("connector_id") != before_id, info)
+    allow_and_deny("after recreate")
+
+    logtxt = subprocess.run(["docker", "logs", "hafw-e2e-ha"], capture_output=True, text=True)
+    full = logtxt.stdout + logtxt.stderr
+    expect("HA log contains no Fernet key", fernet not in full, "")
+    blocks = full.count("Block request from")
+    LOG.append(f"Block request from count={blocks}")
+    expect("HA log shows snitun blocked the denied address", f"Block request from {us_ip}" in full, blocks)
 
 
 def main():
+    frontdoor = "--frontdoor-proto" in sys.argv
+    fernet = ""
     cleanup()
     if os.path.exists(CFG):
         shutil.rmtree(CFG)
     os.makedirs(CFG + "/custom_components")
     shutil.copytree(f"{REPO}/custom_components/ha_firewall", f"{CFG}/custom_components/ha_firewall",
                     ignore=shutil.ignore_patterns("__pycache__"))
+    yaml = ("default_config:\n\nhttp:\n  use_x_forwarded_for: true\n  trusted_proxies:\n    - 10.231.77.20\n"
+            "  ip_ban_enabled: true\n  login_attempts_threshold: 5\n\nlogger:\n  default: warning\n")
+    if frontdoor:
+        shutil.copytree(os.path.join(HERE, "frontdoor", "hafw_proto"), f"{CFG}/custom_components/hafw_proto",
+                        ignore=shutil.ignore_patterns("__pycache__"))
+        yaml += "\nhafw_proto:\n"
     with open(CFG + "/configuration.yaml", "w") as f:
-        f.write("default_config:\n\nhttp:\n  use_x_forwarded_for: true\n  trusted_proxies:\n    - 10.231.77.20\n"
-                "  ip_ban_enabled: true\n  login_attempts_threshold: 5\n\nlogger:\n  default: warning\n")
+        f.write(yaml)
     sh("docker", "network", "create", "--subnet", SUBNET, NET)
     sh("docker", "create", "--name", "hafw-e2e-ha", "--network", NET, "--ip", HA_IP,
        "-e", "TZ=Europe/Amsterdam", IMAGE)
     sh("docker", "cp", CFG + "/.", "hafw-e2e-ha:/config/")
+    if frontdoor:
+        from cryptography.fernet import Fernet
+        fernet = Fernet.generate_key().decode()
+        SECRETS.add(fernet)
+        sh("docker", "network", "create", "--internal", "--subnet", "10.231.78.0/24", "hafw-e2e-door")
+        # HA joins the internal network before it is started.
+        sh("docker", "network", "connect", "--ip", "10.231.78.10", "hafw-e2e-door", "hafw-e2e-ha")
+        sh("docker", "create", "--name", "hafw-e2e-snitun", "--network", "hafw-e2e-door", "--ip", "10.231.78.30",
+           "--entrypoint", "python3", "-e", "HAFW_PROTO_FERNET", IMAGE, "/proto/snitun_server.py",
+           env={"HAFW_PROTO_FERNET": fernet})
+        # Copy into the created container before it starts; copying the directory creates /proto.
+        sh("docker", "cp", os.path.join(HERE, "frontdoor") + "/.", "hafw-e2e-snitun:/proto")
+        sh("docker", "start", "hafw-e2e-snitun")
     sh("docker", "start", "hafw-e2e-ha")
     sh("docker", "run", "-d", "--name", "hafw-e2e-client", "--network", NET, "--ip", CL_IP,
        "python:3.14-slim", "sleep", "infinity")
+    if frontdoor:
+        sh("docker", "network", "connect", "--ip", "10.231.78.20", "hafw-e2e-door", "hafw-e2e-client")
     sh("docker", "exec", "hafw-e2e-client", "mkdir", "-p", "/e2e")
     sh("docker", "cp", os.path.join(HERE, "client_req.py"), "hafw-e2e-client:/e2e/client_req.py")
     ok = wait_for(lambda: host("GET", "/api/onboarding")["status"] == 200, timeout=420)
@@ -169,6 +291,10 @@ def main():
     LOG.append(f"nl_ip={nl_ip} ({cc(nl_ip)}), us_ip={us_ip} ({cc(us_ip)}), us_ip2={us_ip2} ({cc(us_ip2)}), us_ip3={us_ip3} ({cc(us_ip3)})")
     ok = wait_for(lambda: host("GET", "/api/states/sensor.ha_firewall_blocked_today", bearer=access)["status"] == 200, timeout=60)
     expect("blocked_today sensor exists", ok)
+
+    if frontdoor:
+        frontdoor_gate(nl_ip, us_ip, fernet)
+        return _finish()
 
     LOGIN_FLOW = {"client_id": CLIENT_ID, "handler": ["homeassistant", None], "redirect_uri": REDIRECT}
 
@@ -331,13 +457,7 @@ def main():
     errs = [l for l in full.splitlines() if "ha_firewall" in l and ("ERROR" in l or "WARNING" in l)]
     LOG.append("ha_firewall log lines (redacted):\n" + red("\n".join(errs[:40])))
 
-    print("\n==== REQUEST LOG (redacted) ====")
-    print("\n".join(LOG))
-    failed = [n for n, ok, _ in RESULTS if not ok]
-    print(f"\n==== SUMMARY: {len(RESULTS) - len(failed)}/{len(RESULTS)} passed ====")
-    for n in failed:
-        print("FAILED:", n)
-    return 1 if failed else 0
+    return _finish()
 
 
 if __name__ == "__main__":
