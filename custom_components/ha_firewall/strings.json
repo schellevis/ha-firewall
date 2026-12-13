@@ -109,7 +109,7 @@
         "name": "Method filter"
       },
       "callback_exemption": {
-        "name": "Callbacks bypass country filter"
+        "name": "Country filter ignores webhooks and assistants"
       },
       "tripwire": {
         "name": "Tripwire"

@@ -35,7 +35,12 @@ async def async_setup_entry(
                 entry, runtime, "method_filter", "method_filter", "mdi:filter-remove"
             ),
             FirewallSwitch(
-                entry, runtime, "callback_exemption", "callback_exemption", "mdi:webhook"
+                entry,
+                runtime,
+                "callback_exemption",
+                "callback_exemption",
+                "mdi:webhook",
+                object_id="callbacks_bypass_country_filter",
             ),
             FirewallSwitch(
                 entry, runtime, "tripwire", "tripwire", "mdi:alarm-light-outline"

@@ -3019,9 +3019,9 @@ async def test_method_filter_switch_restore_off(hass: HomeAssistant) -> None:
 def test_callback_exemption_translation() -> None:
     """The switch name exists in strings, English and Dutch."""
     for name, text in (
-        ("strings.json", "Callbacks bypass country filter"),
-        ("translations/en.json", "Callbacks bypass country filter"),
-        ("translations/nl.json", "Callbacks langs landfilter"),
+        ("strings.json", "Country filter ignores webhooks and assistants"),
+        ("translations/en.json", "Country filter ignores webhooks and assistants"),
+        ("translations/nl.json", "Landenfilter negeert webhooks en assistenten"),
     ):
         assert (
             _component_text(name)["entity"]["switch"]["callback_exemption"]["name"]
@@ -3814,6 +3814,16 @@ async def test_front_door_switch_restores(hass: HomeAssistant) -> None:
     await _setup(hass)
     assert hass.states.get(FRONT_DOOR).state == STATE_ON
     assert hass.data[DOMAIN].front_door is True
+
+
+async def test_callback_switch_name_and_pinned_entity_id(hass: HomeAssistant) -> None:
+    """The renamed callback switch keeps the entity id an earlier release created."""
+    await _setup(hass)
+    state = hass.states.get(CALLBACK_EXEMPTION)
+    assert state is not None
+    assert state.attributes["friendly_name"].endswith(
+        "Country filter ignores webhooks and assistants"
+    )
 
 
 async def test_front_door_switch_name_and_pinned_entity_id(hass: HomeAssistant) -> None:
