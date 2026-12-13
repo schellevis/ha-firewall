@@ -641,9 +641,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
     - state: `last_success(list_id)`, `stale_ids(now=None)`, `unavailable_ids()`.
     - `async_add_listener(cb) -> unsubscribe`.
     - the key lives in `self._key` and is never exposed (`__repr__` returns `"<ThreatLists>"`). Metadata stores only a short fingerprint of a rejected key (`sha256(key)[:12]`), never the key.
+    - the AbuseIPDB 6-hour floor is reserved in its own atomic file `<directory>/abuseipdb.reserved` before each keyed request (a failed write or a stopping Home Assistant sends nothing); `async_load` takes the later of that file and the metadata. Responses that return after an options change (new generation) change nothing except the already spent reservation; a 304 is accepted only when a cached copy was requested conditionally.
 
 - [ ] **Step 1: Write the failing tests.** Append to `tests/test_threatlists.py`. Add these imports at the top:
-  - `import asyncio`, `from datetime import timedelta`, `from pathlib import Path`, `from unittest.mock import patch`
+  - `import asyncio`, `import time`, `from datetime import timedelta`, `from pathlib import Path`, `from unittest.mock import AsyncMock, PropertyMock, patch`
   - `from homeassistant.core import HomeAssistant`, `from homeassistant.helpers.aiohttp_client import async_get_clientsession`, `from homeassistant.util import dt as dt_util`
   - `from pytest_homeassistant.test_util.aiohttp import AiohttpClientMockResponse`
   - additionally, from `custom_components.ha_firewall.threatlists`: `STORE_KEY, Fetch, FetchError, ThreatLists, fetch, threat_store`
@@ -957,45 +958,83 @@ async def test_ipsum_score_change_refilters_from_disk(lists, aioclient_mock) -> 
     assert aioclient_mock.call_count == 1
 
 
+def _mostly_same(marker: str = "47.0.0.1") -> str:
+    """A valid download under the 50 % change cap that adds one distinctive address."""
+    hosts = _hosts(1500)
+    hosts[0] = marker
+    return "\n".join(hosts) + "\n"
+
+
 async def test_deselect_takes_effect_at_once_during_a_stalled_download(lists, aioclient_mock) -> None:
     aioclient_mock.get(BL_URL, text=_body())
+    aioclient_mock.get(IPSUM_URL, text=_ipsum_body())
     await lists.async_load()
     await _configure(lists, "blocklist_de", "ipsum")
     t = dt_util.utcnow()
-    aioclient_mock.get(IPSUM_URL, text=_ipsum_body())
     await lists.async_refresh(t)
     assert lists.lookup_id(ip_address(LISTED)) == "blocklist_de"
-    gate = asyncio.Event()
+    entered, gate = asyncio.Event(), asyncio.Event()
 
     async def stalled(method, url, data):
+        entered.set()
         await gate.wait()
-        return AiohttpClientMockResponse(method, url, text=_body(1500, "47.0.0.0"))
+        return AiohttpClientMockResponse(method, url, text=_mostly_same())
 
     aioclient_mock.clear_requests()
     aioclient_mock.get(BL_URL, side_effect=stalled)
     task = asyncio.create_task(lists.async_refresh(t + timedelta(hours=7)))
-    await asyncio.sleep(0)
-    lists.set_selection(frozenset({"ipsum"}), "", 2)  # synchronous, while the fetch hangs
-    assert lists.lookup_id(ip_address(LISTED)) in (None, "ipsum")
+    await entered.wait()  # the request is really out
+    lists.set_selection(frozenset({"ipsum"}), "", 2)
     assert "blocklist_de" not in lists.listed_ids(ip_address(LISTED))
     gate.set()
     await task
-    assert lists.lookup_id(ip_address("47.0.0.7")) is None  # late result discarded
+    assert lists.lookup_id(ip_address("47.0.0.1")) is None  # late result discarded
     assert (lists._directory / "blocklist_de.txt").read_text() == _body()  # not overwritten
+
+
+async def test_options_change_during_the_file_write_keeps_disk_and_meta_consistent(
+    lists, hass, tmp_path, aioclient_mock
+) -> None:
+    aioclient_mock.get(BL_URL, text=_body(), headers={"ETag": "v1"})
+    await lists.async_load()
+    await _configure(lists, "blocklist_de")
+    t = dt_util.utcnow()
+    await lists.async_refresh(t)
+    aioclient_mock.clear_requests()
+    aioclient_mock.get(BL_URL, text=_mostly_same(), headers={"ETag": "v2"})
+    real_write = tl._write
+    writing = asyncio.Event()
+
+    def slow_write(path, data):
+        hass.loop.call_soon_threadsafe(writing.set)
+        time.sleep(0.2)
+        real_write(path, data)
+
+    with patch.object(tl, "_write", slow_write):
+        task = asyncio.create_task(lists.async_refresh(t + timedelta(hours=7)))
+        await writing.wait()
+        lists.set_selection(frozenset({"blocklist_de"}), "", 3)  # new generation mid-write
+        await task
+    again = _fresh(hass, tmp_path)
+    await again.async_load()
+    await again.async_configure(frozenset({"blocklist_de"}), "", 2)
+    assert again._meta["blocklist_de"]["etag"] == "v2"
+    assert again.lookup_id(ip_address("47.0.0.1")) == "blocklist_de"  # file matches meta
 
 
 async def test_remove_during_a_stalled_download(lists, aioclient_mock, hass_storage) -> None:
     await lists.async_load()
     await _configure(lists, "blocklist_de")
-    gate = asyncio.Event()
+    entered, gate = asyncio.Event(), asyncio.Event()
 
     async def stalled(method, url, data):
+        entered.set()
         await gate.wait()
         return AiohttpClientMockResponse(method, url, text=_body())
 
     aioclient_mock.get(BL_URL, side_effect=stalled)
     task = asyncio.create_task(lists.async_refresh())
-    await asyncio.sleep(0)
+    await entered.wait()
     remove = asyncio.create_task(lists.async_remove())
     await asyncio.sleep(0)
     assert lists.lookup_id(ip_address(LISTED)) is None
@@ -1004,6 +1043,90 @@ async def test_remove_during_a_stalled_download(lists, aioclient_mock, hass_stor
     await remove
     assert not (lists._directory / "blocklist_de.txt").exists()
     assert STORE_KEY not in hass_storage
+
+
+async def test_abuseipdb_reservation_write_failure_sends_nothing(lists, hass, tmp_path, aioclient_mock) -> None:
+    aioclient_mock.get(ABUSE_URL, text=_body())
+    await lists.async_load()
+    await _configure(lists, "abuseipdb", key=KEY)
+    real_write = tl._write
+
+    def failing(path, data):
+        if path.name == "abuseipdb.reserved":
+            raise OSError("disk full")
+        real_write(path, data)
+
+    with patch.object(tl, "_write", failing):
+        await lists.async_refresh()
+    assert aioclient_mock.call_count == 0
+
+
+async def test_abuseipdb_reservation_survives_a_lost_store_write(lists, hass, tmp_path, aioclient_mock) -> None:
+    aioclient_mock.get(ABUSE_URL, status=500)
+    await lists.async_load()
+    await _configure(lists, "abuseipdb", key=KEY)
+    t = dt_util.utcnow()
+    with patch.object(lists._store, "async_save", new=AsyncMock()):
+        await lists.async_refresh(t)  # Store "saves" nothing
+    assert aioclient_mock.call_count == 1
+    again = _fresh(hass, tmp_path)
+    await again.async_load()
+    await again.async_configure(frozenset({"abuseipdb"}), KEY, 2)
+    await again.async_refresh(t + timedelta(hours=5))
+    assert aioclient_mock.call_count == 1  # the reservation file held the floor
+    await again.async_refresh(t + timedelta(hours=6, seconds=1))
+    assert aioclient_mock.call_count == 2
+
+
+async def test_abuseipdb_not_called_while_stopping(lists, hass, aioclient_mock) -> None:
+    aioclient_mock.get(ABUSE_URL, text=_body())
+    await lists.async_load()
+    await _configure(lists, "abuseipdb", key=KEY)
+    with patch.object(type(hass), "is_stopping", new_callable=PropertyMock, return_value=True):
+        await lists.async_refresh()
+    assert aioclient_mock.call_count == 0
+
+
+async def test_refusal_of_a_replaced_key_does_not_disable_the_new_key(lists, hass, tmp_path, aioclient_mock) -> None:
+    await lists.async_load()
+    await _configure(lists, "abuseipdb", key=KEY)
+    entered, gate = asyncio.Event(), asyncio.Event()
+
+    async def refused(method, url, data):
+        entered.set()
+        await gate.wait()
+        return AiohttpClientMockResponse(method, url, status=401)
+
+    aioclient_mock.get(ABUSE_URL, side_effect=refused)
+    t = dt_util.utcnow()
+    task = asyncio.create_task(lists.async_refresh(t))
+    await entered.wait()
+    lists.set_selection(frozenset({"abuseipdb"}), KEY + "B", 2)  # key replaced mid-request
+    gate.set()
+    await task
+    assert lists.key_invalid is False
+    again = _fresh(hass, tmp_path)
+    await again.async_load()
+    await again.async_configure(frozenset({"abuseipdb"}), KEY + "B", 2)
+    assert again.key_invalid is False
+    aioclient_mock.clear_requests()
+    aioclient_mock.get(ABUSE_URL, text=_body())
+    await again.async_refresh(t + timedelta(hours=6, seconds=1))  # eligible after the floor
+    assert aioclient_mock.call_count == 1
+
+
+async def test_cold_304_is_a_failure(lists, aioclient_mock) -> None:
+    aioclient_mock.get(BL_URL, status=304)
+    await lists.async_load()
+    await _configure(lists, "blocklist_de")
+    t = dt_util.utcnow()
+    await lists.async_refresh(t)
+    assert lists.last_success("blocklist_de") is None
+    assert lists.unavailable_ids() == ("blocklist_de",)
+    await lists.async_refresh(t + timedelta(minutes=30))
+    assert aioclient_mock.call_count == 1  # failure backoff, not the 6 h interval
+    await lists.async_refresh(t + timedelta(hours=1, seconds=1))
+    assert aioclient_mock.call_count == 2
 
 
 async def test_stale_ids(lists, aioclient_mock) -> None:
@@ -1157,6 +1280,9 @@ def _write(path: Path, data: bytes) -> None:
     tmp = path.with_suffix(".tmp")
     tmp.write_bytes(data)
     os.replace(tmp, path)
+
+
+_RESERVATION = "abuseipdb.reserved"  # own atomic file: a failed write raises, unlike Store
 
 
 def remove_dir(directory: Path) -> None:
@@ -1345,6 +1471,15 @@ class ThreatLists:
                 self._meta = {
                     k: dict(v) for k, v in lists.items() if k in CATALOGUE and isinstance(v, dict)
                 }
+        # The AbuseIPDB reservation file is authoritative for the 6-hour floor.
+        reserved = _dt(
+            await self._hass.async_add_executor_job(_read, self._directory / _RESERVATION)
+        )
+        if reserved is not None:
+            meta = self._meta.setdefault("abuseipdb", {})
+            current = _dt(meta.get("next_allowed"))
+            if current is None or reserved > current:
+                meta["next_allowed"] = _iso(reserved)
         self._notify()
 
     def _due(self, list_id: str, now: datetime) -> bool:
@@ -1379,20 +1514,36 @@ class ThreatLists:
     async def _refresh_one(self, list_id: str, now: datetime) -> None:
         spec = CATALOGUE[list_id]
         generation = self._generation
+        used_key = self._key
         meta = self._meta.setdefault(list_id, {})
+        if spec.keyed:
+            # The blacklist budget is spent when the request leaves. Reserve the
+            # six-hour floor in an own atomic file first; if that write fails, or
+            # Home Assistant is stopping, do not send (Store swallows write errors).
+            if self._hass.is_stopping:
+                return
+            until = now + spec.refresh
+            try:
+                await self._hass.async_add_executor_job(
+                    _write, self._directory / _RESERVATION, _iso(until).encode()
+                )
+            except OSError as err:
+                _LOGGER.warning(
+                    "HA Firewall: list %s not refreshed: reservation not saved (%s)",
+                    list_id,
+                    type(err).__name__,
+                )
+                return
+            meta["next_allowed"] = _iso(until)
         meta["last_attempt"] = _iso(now)
         meta["last_ok"] = False
-        if spec.keyed:
-            # The blacklist budget is spent when the request leaves: persist the
-            # six-hour floor before sending, so a crash or restart cannot spend more.
-            meta["next_allowed"] = _iso(now + spec.refresh)
         await self._save()
         loaded = list_id in self._parsed
         try:
             result = await fetch(
                 async_get_clientsession(self._hass),
                 spec,
-                key=self._key,
+                key=used_key,
                 etag=meta.get("etag") if loaded else None,
                 last_modified=meta.get("last_modified") if loaded else None,
                 pace=self._pace,
@@ -1404,7 +1555,16 @@ class ThreatLists:
             )
             await self._save()
             return
-        if result.status == 304:
+        if generation != self._generation:
+            # Options changed while the request was out (e.g. a new key): this
+            # response belongs to an older configuration. Keep the spent reservation,
+            # change nothing else.
+            await self._save()
+            return
+        if result.status == 304 and not loaded:
+            meta.pop("pending_digest", None)
+            _LOGGER.warning("HA Firewall: list %s answered 304 without a cached copy", list_id)
+        elif result.status == 304:
             meta.update(last_ok=True, last_success=_iso(now))
             meta.pop("pending_digest", None)
         elif result.status == 429:
@@ -1415,7 +1575,7 @@ class ThreatLists:
             _LOGGER.warning("HA Firewall: list %s rate-limited (HTTP 429)", list_id)
         elif result.status in (401, 403):  # only the keyed source returns these
             self.key_invalid = True
-            meta["key_refused"] = _key_mark(self._key)
+            meta["key_refused"] = _key_mark(used_key)
             _LOGGER.warning(
                 "HA Firewall: list %s refused the API key (HTTP %s)", list_id, result.status
             )
@@ -1445,8 +1605,10 @@ class ThreatLists:
         await self._hass.async_add_executor_job(
             _write, self._directory / f"{list_id}.txt", result.body
         )
-        if generation != self._generation:
-            return
+        # The file is on disk now: commit the metadata that describes it, even if
+        # the options changed during the write, so disk and metadata never disagree
+        # (the bytes are a validated copy of this list; the score filter is applied
+        # on load). Publishing to the index still requires the same generation.
         meta.update(
             last_ok=True,
             last_success=_iso(now),
@@ -1458,6 +1620,8 @@ class ThreatLists:
         meta.pop("key_refused", None)
         if not CATALOGUE[list_id].keyed:
             meta.pop("next_allowed", None)
+        if generation != self._generation or list_id not in self.selection:
+            return
         self._parsed[list_id] = parsed
         await self._rebuild(generation)
 
@@ -1483,8 +1647,9 @@ class ThreatLists:
 
 Notes for the implementer:
 - A refresh that runs while `async_remove` waits for the lock may still call `_save()` once after its request returns. `async_remove` then deletes the store afterwards, so the final state has no store. `test_remove_during_a_stalled_download` checks exactly that.
+- `hass.is_stopping` is a property on `HomeAssistant` in the pinned release. If the name differs, use `hass.state is not CoreState.running`.
 - `set_selection` is the only place that changes `selection` outside `async_remove`; `__init__` calls it synchronously from the options listener (Task 4) before scheduling `async_configure` + `async_refresh`.
-- In `test_deselect_takes_effect_at_once_during_a_stalled_download` the stalled side effect needs the event loop to reach the fetch before `set_selection`. If `await asyncio.sleep(0)` is not enough, loop `for _ in range(5): await asyncio.sleep(0)`.
+- The stalled tests use an explicit `entered` event set inside the mock's side effect, so the request is provably in flight before the options change.
 
 - [ ] **Step 4: Run the full suite** — expected all pass.
 
