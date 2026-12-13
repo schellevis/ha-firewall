@@ -11,7 +11,7 @@ import hashlib
 import hmac
 from html import escape
 from http import HTTPStatus
-from ipaddress import IPv4Address, IPv6Address, IPv6Network, ip_address
+from ipaddress import IPv4Address, IPv6Address, ip_address
 import logging
 import os
 import re
@@ -43,7 +43,15 @@ from .const import (
     LIMIT_WINDOW,
     MIN_UNLOCK_MINUTES,
 )
-from .rules import IPAddress, clamp_minutes, parse_ip, resolve_client
+from .rules import (
+    IPV6_SOURCE_PREFIX,  # noqa: F401 - re-exported
+    IPAddress,
+    Source,
+    clamp_minutes,
+    parse_ip,
+    resolve_client,
+    source_key,
+)
 from .runtime import active
 
 _LOGGER = logging.getLogger(__name__)
@@ -55,7 +63,6 @@ RECORD_VERSION = 1
 RECORD_MINOR_VERSION = 1
 TOTP_STEP = 30
 MAX_TRACKED_IPS = 10_000
-IPV6_SOURCE_PREFIX = 64  # one IPv6 "host" for the limiter
 
 NOTIFICATION_ID_BAN = "ip-ban"
 NOTIFICATION_ID_ATTACK = "ha_firewall_unlock_attack"
@@ -72,8 +79,6 @@ def forwarded_for(request: web.Request) -> list[str]:
 
 _MISSING: Final = object()
 _SECRET_ID_RE = re.compile(r"[0-9a-f]{16}")
-
-type Source = IPv4Address | IPv6Network
 
 
 class UnlockResult(StrEnum):
@@ -173,11 +178,8 @@ async def async_write_fresh_record(
     )
 
 
-def limiter_source(ip: IPAddress) -> Source:
-    """Limiter bucket: an IPv4 address, or the /64 of an IPv6 address."""
-    if isinstance(ip, IPv6Address):
-        return IPv6Network((ip, IPV6_SOURCE_PREFIX), strict=False)
-    return ip
+# Limiter bucket: an IPv4 address, or the /64 of an IPv6 address.
+limiter_source = source_key
 
 
 def _grant_minutes(minutes: Any) -> int:

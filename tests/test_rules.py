@@ -1,6 +1,7 @@
 """Tests for the pure decision rules."""
 
-from ipaddress import ip_address
+from ipaddress import IPv6Network, ip_address
+from pathlib import Path
 
 import pytest
 
@@ -12,6 +13,7 @@ from custom_components.ha_firewall.rules import (
     decide,
     format_asn,
     is_login_path,
+    is_tripwire_path,
     is_unlock_path,
     parse_asn,
     parse_asns,
@@ -19,6 +21,8 @@ from custom_components.ha_firewall.rules import (
     parse_networks,
     resolve_client,
     sanitize,
+    source_key,
+    tripwire_category,
 )
 
 
@@ -648,3 +652,128 @@ def test_unspecified_peer_is_never_unlocked() -> None:
         allowed_countries=frozenset({"NL"}),
     )
     assert decision == Decision(False, Rule.COUNTRY, None)
+
+
+# --- tripwire paths ----------------------------------------------------------
+
+_FIXTURES = Path(__file__).parent / "fixtures"
+
+
+def _fixture_paths(name: str) -> list[str]:
+    lines = (_FIXTURES / name).read_text(encoding="utf-8").splitlines()
+    return [line.strip() for line in lines if line.strip() and not line.startswith("#")]
+
+
+def test_new_rule_names() -> None:
+    assert Rule.JAILED == "jailed"
+    assert Rule.TRIPWIRE == "tripwire"
+
+
+def test_tripwire_real_scan() -> None:
+    """Exactly the listed paths of the 2026-12-01 scan do not trip."""
+    paths = _fixture_paths("scan_paths_2026-12-01.txt")
+    misses = set(_fixture_paths("scan_paths_2026-12-01.misses.txt"))
+    assert len(paths) == 570 and len(misses) == 231
+    assert misses <= set(paths)
+    assert {p for p in paths if not is_tripwire_path(p)} == misses
+    assert paths[:2] == ["/", "/.git/HEAD"] and is_tripwire_path(paths[1])
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "",
+        "/",
+        "/config",
+        "/config/backup",
+        "/config/integrations/integration/ha_firewall",
+        "/lovelace/0",
+        "/history",
+        "/logbook",
+        "/energy",
+        "/todo",
+        "/profile/general",
+        "/developer-tools/state",
+        "/media-browser",
+        "/hassio/dashboard",
+        "/manifest.json",
+        "/service_worker.js",
+        "/sw-modern.js",
+        "/robots.txt",
+        "/.well-known/change-password",
+        "/auth/authorize",
+        "/auth/login_flow",
+        "/auth/token",
+        "/api/",
+        "/api/.env",
+        "/api/hassio_ingress/abc/.git/HEAD",
+        "/api/hassio_ingress/abc/index.php",
+        "/api/ha_firewall/unlock/abc",
+        "/local/foo.php",
+        "/local/.env",
+        "/hacsfiles/card/.env",
+        "/static/icons/x.png",
+        "/frontend_latest/app.js",
+        "/frontend_es5/app.js",
+        "/x.phtml",
+        "/x.phpx",
+        "/foo/actuator/env",
+        "/cvs",
+        "/backup.zip",
+    ],
+)
+def test_tripwire_not_real_ha_paths(path: str) -> None:
+    assert is_tripwire_path(path) is False
+    assert tripwire_category(path) is None
+
+
+@pytest.mark.parametrize(
+    ("path", "category"),
+    [
+        ("/.env", "env"),
+        ("/.ENV", "env"),
+        ("/API/.env", "env"),  # excluded prefixes are case-sensitive, like HA routes
+        ("/.env/", "env"),
+        ("/.env;", "env"),
+        ("/Api/.git/HEAD", "vcs"),
+        ("/a/b/.git/config", "vcs"),
+        ("/_darcs/prefs/binaries", "vcs"),
+        ("/CVS/Entries", "vcs"),
+        ("/.bash_history", "secrets"),
+        ("/.DS_Store", "secrets"),
+        ("/.htpasswd.bak", "secrets"),
+        ("/.aws/credentials", "secrets"),
+        ("/wp-login", "wordpress"),
+        ("/blog/wp-admin/", "wordpress"),
+        ("/x.PHP", "php"),
+        ("/x.php5", "php"),
+        ("/x.php.bak", "php"),
+        ("/x.php~", "php"),
+        ("/x.php_", "php"),
+        ("/x.php-old", "php"),
+        ("/x.php;.jpg", "php"),
+        ("/actuator", "actuator"),
+        ("/actuator/heapdump", "actuator"),
+        ("/elmah.AXD", "aspnet"),
+        ("/dump.SQL", "sql"),
+        ("/db.sql.gz", "sql"),
+    ],
+)
+def test_tripwire_matches_with_category(path: str, category: str) -> None:
+    assert is_tripwire_path(path) is True
+    assert tripwire_category(path) == category
+
+
+def test_source_key() -> None:
+    assert source_key(ip_address("34.77.83.204")) == ip_address("34.77.83.204")
+    assert source_key(ip_address("2a01:4f8:1:2::1")) == IPv6Network("2a01:4f8:1:2::/64")
+
+
+@pytest.mark.parametrize(
+    "raw", ["2a01:4f8:1:2::%x", "2a01:4f8:1:2::%[x](y)", "2a01:4f8:1:2::5%eth0"]
+)
+def test_source_key_drops_ipv6_scope(raw: str) -> None:
+    """A scope id is client text: aligned and unaligned scoped addresses share one key."""
+    key = source_key(ip_address(raw))
+    assert key == IPv6Network("2a01:4f8:1:2::/64")
+    assert str(key) == "2a01:4f8:1:2::/64"

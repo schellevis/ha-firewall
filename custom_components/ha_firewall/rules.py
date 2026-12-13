@@ -31,6 +31,19 @@ from .const import (
 type IPAddress = IPv4Address | IPv6Address
 type IPNetwork = IPv4Network | IPv6Network
 
+IPV6_SOURCE_PREFIX = 64  # one IPv6 "host" (limiter bucket, jail key)
+type Source = IPv4Address | IPv6Network
+
+
+def source_key(ip: IPAddress) -> Source:
+    """Bucket of a client: the IPv4 address, or the /64 of an IPv6 address."""
+    if isinstance(ip, IPv6Address):
+        # From the integer value: an IPv6 scope id (`%...`) is client-chosen
+        # text and, for an address with zero host bits, would otherwise stay
+        # in the network (a second identity for the same /64).
+        return IPv6Network((int(ip), IPV6_SOURCE_PREFIX), strict=False)
+    return ip
+
 
 class Rule(StrEnum):
     """Rule that blocked a request."""
@@ -38,6 +51,8 @@ class Rule(StrEnum):
     LOGIN = "login"
     COUNTRY = "country"
     METHOD = "method"
+    JAILED = "jailed"
+    TRIPWIRE = "tripwire"
 
 
 @dataclass(frozen=True, slots=True)
@@ -219,6 +234,87 @@ def is_login_path(path: str) -> bool:
 def is_unlock_path(path: str) -> bool:
     """Return True if the path belongs to the unlock view."""
     return path.startswith(UNLOCK_PATH_PREFIX)
+
+# Prefixes under which Home Assistant itself serves content (API and add-on
+# ingress, the www folder, HACS, frontend assets): never a tripwire. Compared
+# case-sensitively, like HA's routes, so `/API/.env` still trips.
+_TRIPWIRE_EXCLUDED = ("/api/", "/local/", "/hacsfiles/", "/static/", "/frontend_")
+_TRIPWIRE_VCS = (".git", ".svn", ".hg", ".bzr")
+_TRIPWIRE_DOTFILES = frozenset(
+    {
+        ".aws",
+        ".azure",
+        ".ssh",
+        ".docker",
+        ".dockercfg",
+        ".kube",
+        ".npmrc",
+        ".pypirc",
+        ".netrc",
+        "_netrc",
+        ".ds_store",
+        ".my.cnf",
+        ".pgpass",
+        ".s3cfg",
+    }
+)
+_TRIPWIRE_PHP = re.compile(r"\.php[0-9]?(?:$|[.~_;-])")
+# Every value `tripwire_category` can return, plus the hook's fallback "other".
+# Stored jail entries with any other category are rejected on load, so only
+# these fixed strings ever reach Markdown (dry run, notifications).
+TRIPWIRE_CATEGORIES = frozenset(
+    {"env", "vcs", "secrets", "wordpress", "php", "actuator", "aspnet", "sql", "other"}
+)
+
+
+def tripwire_category(path: str) -> str | None:
+    """Category of a path Home Assistant never serves but scanners request.
+
+    None for every other path. Deliberately conservative (repeated hits jail
+    the client); see docs/superpowers/specs/2026-12-01-tripwire-ban-design.md
+    §3. The category, not the raw path, is what the jail stores.
+    """
+    if path.startswith(_TRIPWIRE_EXCLUDED):
+        return None
+    segments = [segment.lower() for segment in path.split("/") if segment]
+    if not segments:
+        return None
+    for index, segment in enumerate(segments):
+        if segment.startswith(".env"):
+            return "env"
+        if (
+            segment.startswith(_TRIPWIRE_VCS)
+            or segment == "_darcs"
+            or (
+                segment == "cvs"
+                and segments[index + 1 : index + 2] in (["root"], ["entries"])
+            )
+        ):
+            return "vcs"
+        if (
+            segment in _TRIPWIRE_DOTFILES
+            or segment.startswith(".htpasswd")
+            or (segment.startswith(".") and segment.endswith("_history"))
+        ):
+            return "secrets"
+        if segment.startswith("wp-"):
+            return "wordpress"
+    last = segments[-1]
+    if _TRIPWIRE_PHP.search(last):
+        return "php"
+    if segments[0] == "actuator":
+        return "actuator"
+    if last.endswith(".axd"):
+        return "aspnet"
+    if last.endswith((".sql", ".sql.gz")):
+        return "sql"
+    return None
+
+
+def is_tripwire_path(path: str) -> bool:
+    """Return True if the path is a tripwire (see `tripwire_category`)."""
+    return tripwire_category(path) is not None
+
 
 
 def decide(
