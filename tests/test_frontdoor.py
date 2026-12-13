@@ -6,18 +6,26 @@ from dataclasses import replace
 from ipaddress import IPv6Address, ip_address, ip_network
 import logging
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from homeassistant.components.http.ban import KEY_BAN_MANAGER
 from homeassistant.core import HomeAssistant
+from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import issue_registry as ir
-from pytest_homeassistant.common import async_capture_events
+from pytest_homeassistant.common import MockConfigEntry, async_capture_events
+import pyotp
 import pytest
 from snitun.client.access_list import AccessList, AccessListAction
 from snitun.client.connector import TransportConnector
 
 from custom_components.ha_firewall.const import (
+    CONF_ALLOWED_COUNTRIES,
     CONF_FRONT_DOOR_COUNTRY,
+    CONF_JAIL_DAYS,
+    CONF_TOTP_SECRET,
+    CONF_TRUSTED_NETWORKS,
+    CONF_UNLOCK_ID,
+    CONF_UNLOCK_MINUTES,
     DOMAIN,
     EVENT_BLOCKED,
     ISSUE_FRONT_DOOR_UNAVAILABLE,
@@ -561,6 +569,65 @@ def test_own_denials_suppress_one_snitun_warning(
         logger.warning("Block request from %s per policy", other)
         assert str(other) in caplog.text
     door.detach()
+
+
+async def test_front_door_country_applies_without_reload(hass: HomeAssistant) -> None:
+    """Saving the option denies at the door through the listener, with no reload."""
+    secret = pyotp.random_base32()
+    with (
+        patch(
+            "custom_components.ha_firewall.geoip.GeoIPDatabase.async_update",
+            AsyncMock(return_value=False),
+        ),
+        patch(
+            "custom_components.ha_firewall.threatlists.ThreatLists.async_refresh",
+            AsyncMock(),
+        ),
+    ):
+        entry = MockConfigEntry(
+            domain=DOMAIN,
+            data={
+                CONF_UNLOCK_ID: "unlock-id-for-tests-0123456789abcdefghijklmnop",
+                CONF_TOTP_SECRET: secret,
+                "enrolled_counter": 0,
+            },
+            options={
+                CONF_ALLOWED_COUNTRIES: ["NL"],
+                CONF_TRUSTED_NETWORKS: [],
+                CONF_UNLOCK_MINUTES: 60,
+            },
+        )
+        entry.add_to_hass(hass)
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+    runtime = hass.data[DOMAIN]
+    door, connector = _arm(hass, runtime)
+    door.reconcile()
+    runtime.geoip = MagicMock(loaded=True, lookup=MagicMock(return_value="US"))
+    assert connector._access_list.check_policy(ip_address("8.8.8.8")) is True  # noqa: SLF001
+
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {"next_step_id": "settings"}
+    )
+    with patch.object(hass.config_entries, "async_reload", AsyncMock()) as reload:
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"],
+            {
+                CONF_ALLOWED_COUNTRIES: ["NL"],
+                CONF_TRUSTED_NETWORKS: [],
+                CONF_UNLOCK_MINUTES: 60,
+                CONF_JAIL_DAYS: 30,
+                CONF_FRONT_DOOR_COUNTRY: True,
+            },
+        )
+        await hass.async_block_till_done()
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    reload.assert_not_called()
+    assert runtime.settings.front_door_country is True
+    assert connector._access_list is runtime.door.policy  # noqa: SLF001
+    assert connector._access_list.check_policy(ip_address("8.8.8.8")) is False  # noqa: SLF001
+    runtime.door.detach()
 
 
 def test_attach_failure_leaves_the_previous_list(

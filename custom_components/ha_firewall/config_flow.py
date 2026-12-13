@@ -23,6 +23,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.http import current_request
 from homeassistant.helpers.network import NoURLAvailableError, get_url
 from homeassistant.helpers.selector import (
+    BooleanSelector,
     NumberSelector,
     NumberSelectorConfig,
     NumberSelectorMode,
@@ -42,6 +43,7 @@ from .const import (
     CONF_ALLOWED_ASNS,
     CONF_ALLOWED_COUNTRIES,
     CONF_ENROLLED_COUNTER,
+    CONF_FRONT_DOOR_COUNTRY,
     CONF_IPSUM_MIN_SCORE,
     CONF_JAIL_DAYS,
     CONF_THREAT_LISTS,
@@ -51,6 +53,7 @@ from .const import (
     CONF_UNLOCK_MINUTES,
     DEFAULT_ALLOWED_ASNS,
     DEFAULT_ALLOWED_COUNTRIES,
+    DEFAULT_FRONT_DOOR_COUNTRY,
     DEFAULT_IPSUM_MIN_SCORE,
     DEFAULT_JAIL_DAYS,
     DEFAULT_TRUSTED_NETWORKS,
@@ -161,6 +164,12 @@ def _settings_schema(defaults: Mapping[str, Any]) -> probatio.Schema:
                     min=0, max=MAX_JAIL_DAYS, step=1, mode=NumberSelectorMode.BOX
                 )
             ),
+            probatio.Required(
+                CONF_FRONT_DOOR_COUNTRY,
+                default=bool(
+                    defaults.get(CONF_FRONT_DOOR_COUNTRY, DEFAULT_FRONT_DOOR_COUNTRY)
+                ),
+            ): BooleanSelector(),
         }
     )
 
@@ -254,6 +263,7 @@ def _validate_settings(
         CONF_UNLOCK_MINUTES: minutes,
         CONF_JAIL_DAYS: jail_days,
         CONF_ALLOWED_ASNS: asns,
+        CONF_FRONT_DOOR_COUNTRY: user_input.get(CONF_FRONT_DOOR_COUNTRY) is True,
     }
     return cleaned, errors
 

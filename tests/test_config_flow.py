@@ -24,6 +24,7 @@ from custom_components.ha_firewall.const import (
     CONF_ALLOWED_ASNS,
     CONF_ABUSEIPDB_KEY,
     CONF_ALLOWED_COUNTRIES,
+    CONF_FRONT_DOOR_COUNTRY,
     CONF_IPSUM_MIN_SCORE,
     CONF_JAIL_DAYS,
     CONF_LOG_BLOCKED,
@@ -90,6 +91,7 @@ async def test_user_step_defaults(hass: HomeAssistant) -> None:
         CONF_UNLOCK_MINUTES: 60,
         CONF_JAIL_DAYS: 30,
         CONF_ALLOWED_ASNS: [],
+        CONF_FRONT_DOOR_COUNTRY: False,
     }
 
 
@@ -159,6 +161,7 @@ async def test_full_flow_creates_entry(hass: HomeAssistant) -> None:
         CONF_UNLOCK_MINUTES: 30,
         CONF_JAIL_DAYS: 30,
         CONF_ALLOWED_ASNS: [],
+        CONF_FRONT_DOOR_COUNTRY: False,
     }
     await hass.async_block_till_done()
     rt = hass.data[DOMAIN]
@@ -259,12 +262,28 @@ async def test_options_settings_in_place(hass: HomeAssistant) -> None:
         CONF_UNLOCK_MINUTES: 30,
         CONF_JAIL_DAYS: 30,
         CONF_ALLOWED_ASNS: [],
+        CONF_FRONT_DOOR_COUNTRY: False,
     }
     assert hass.data[DOMAIN] is rt
     assert rt.settings.allowed_countries == frozenset({"NL", "DE"})
     assert rt.settings.unlock_minutes == 30
     assert len(rt.settings.trusted) == 1
     assert hass.data[UNLOCK_MANAGER_KEY] is mgr
+
+
+async def test_settings_shows_and_saves_front_door_country(hass: HomeAssistant) -> None:
+    """The settings step offers the front-door country option, default off."""
+    entry = await _entry(hass)
+    result = await _open_settings(hass, entry)
+    defaults = {str(k): k.default() for k in result["data_schema"].schema}
+    assert defaults[CONF_FRONT_DOOR_COUNTRY] is False
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {**USER_INPUT, CONF_FRONT_DOOR_COUNTRY: True}
+    )
+    await hass.async_block_till_done()
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert entry.options[CONF_FRONT_DOOR_COUNTRY] is True
+    assert hass.data[DOMAIN].settings.front_door_country is True
 
 
 async def test_options_settings_errors(hass: HomeAssistant) -> None:

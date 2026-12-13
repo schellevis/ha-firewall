@@ -9,11 +9,13 @@
           "allowed_asns": "Netwerken (AS-nummers) die het landenfilter omzeilen",
           "trusted_networks": "Vertrouwde netwerken (IP of CIDR)",
           "unlock_minutes": "Duur nood-release (minuten)",
-          "jail_days": "Duur van de gevangenis (dagen)"
+          "jail_days": "Duur van de gevangenis (dagen)",
+          "front_door_country": "Landenfilter ook toepassen bij de Nabu Casa-voordeur"
         },
         "data_description": {
           "allowed_asns": "Bijvoorbeeld AS1136 voor je mobiele provider. Adressen in deze netwerken komen door het landenfilter, ook wanneer hun locatie verkeerd is; de aanmeldpagina blijft voor hen geblokkeerd. Vermijd cloud- en hostingnetwerken.",
-          "jail_days": "Hoe lang een adres opgesloten blijft na herhaalde verzoeken om paden die Home Assistant nooit aanbiedt (alleen als de schakelaar Struikeldraad aan staat). 0 = permanent. Een wijziging geldt alleen voor nieuwe opsluitingen."
+          "jail_days": "Hoe lang een adres opgesloten blijft na herhaalde verzoeken om paden die Home Assistant nooit aanbiedt (alleen als de schakelaar Struikeldraad aan staat). 0 = permanent. Een wijziging geldt alleen voor nieuwe opsluitingen.",
+          "front_door_country": "Blokkeert Remote UI-verbindingen uit niet-toegestane landen vóór de TLS-handshake van Home Assistant. Let op: vanuit het buitenland is de ontgrendelpagina dan niet bereikbaar via Nabu Casa; gebruik een directe verbinding of een ander netwerk."
         }
       },
       "totp": {
@@ -52,11 +54,13 @@
           "allowed_asns": "Netwerken (AS-nummers) die het landenfilter omzeilen",
           "trusted_networks": "Vertrouwde netwerken (IP of CIDR)",
           "unlock_minutes": "Duur nood-release (minuten)",
-          "jail_days": "Duur van de gevangenis (dagen)"
+          "jail_days": "Duur van de gevangenis (dagen)",
+          "front_door_country": "Landenfilter ook toepassen bij de Nabu Casa-voordeur"
         },
         "data_description": {
           "allowed_asns": "Bijvoorbeeld AS1136 voor je mobiele provider. Adressen in deze netwerken komen door het landenfilter, ook wanneer hun locatie verkeerd is; de aanmeldpagina blijft voor hen geblokkeerd. Vermijd cloud- en hostingnetwerken.",
-          "jail_days": "Hoe lang een adres opgesloten blijft na herhaalde verzoeken om paden die Home Assistant nooit aanbiedt (alleen als de schakelaar Struikeldraad aan staat). 0 = permanent. Een wijziging geldt alleen voor nieuwe opsluitingen."
+          "jail_days": "Hoe lang een adres opgesloten blijft na herhaalde verzoeken om paden die Home Assistant nooit aanbiedt (alleen als de schakelaar Struikeldraad aan staat). 0 = permanent. Een wijziging geldt alleen voor nieuwe opsluitingen.",
+          "front_door_country": "Blokkeert Remote UI-verbindingen uit niet-toegestane landen vóór de TLS-handshake van Home Assistant. Let op: vanuit het buitenland is de ontgrendelpagina dan niet bereikbaar via Nabu Casa; gebruik een directe verbinding of een ander netwerk."
         }
       },
       "threat_lists": {
@@ -110,6 +114,9 @@
       "threat_lists": {
         "name": "Dreigingslijsten"
       },
+      "front_door": {
+        "name": "Voordeur"
+      },
       "log_blocked": {
         "name": "Geblokkeerde verzoeken loggen"
       }
@@ -152,6 +159,10 @@
     "abuseipdb_key_invalid": {
       "title": "HA Firewall: AbuseIPDB-sleutel geweigerd",
       "description": "AbuseIPDB weigerde de API-sleutel. De AbuseIPDB-lijst wordt niet meer ververst tot je onder Configureren → Dreigingslijsten een geldige sleutel invult."
+    },
+    "front_door_unavailable": {
+      "title": "Voordeur kon niet koppelen",
+      "description": "De Remote UI-verbinding van Nabu Casa heeft een onverwachte interne structuur (waarschijnlijk na een update van Home Assistant Cloud), dus de voordeur is niet actief. De firewall beschermt nog steeds elk HTTP-verzoek. Zet de voordeurschakelaar uit om deze melding te sluiten en kijk of er een update van HA Firewall is."
     }
   },
   "services": {

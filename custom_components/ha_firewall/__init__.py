@@ -39,14 +39,17 @@ from .const import (
     HOSTING_ASNS,
     ISSUE_ABUSEIPDB_KEY,
     ISSUE_ASN,
+    ISSUE_FRONT_DOOR_UNAVAILABLE,
     ISSUE_GEOIP,
     ISSUE_HOOK,
     ISSUE_HOSTING_ASN,
     ISSUE_THREAT_LIST_STALE,
     ISSUE_THREAT_LIST_UNAVAILABLE,
     ISSUE_THRESHOLD,
+    SIGNAL_CLOUD_REMOTE_UPDATE,
 )
 from .blocklog import BlockLog
+from .frontdoor import FrontDoor, async_reconcile
 from .geoip import ASN, COUNTRY, GeoIPDatabase
 from .hook import hook_order_ok, install_hook
 from .jail import Jail, jail_store
@@ -90,6 +93,7 @@ _LIFETIME_ISSUES = (
     ISSUE_THREAT_LIST_UNAVAILABLE,
     ISSUE_THREAT_LIST_STALE,
     ISSUE_ABUSEIPDB_KEY,
+    ISSUE_FRONT_DOOR_UNAVAILABLE,
 )
 # A disable in these states still has an unload of this lifetime ahead of it
 # (or in progress). The listener ends the lifetime only once that cannot happen.
@@ -251,11 +255,14 @@ def _apply_asn(hass: HomeAssistant, rt: FirewallRuntime) -> None:
 def end_lifetime(hass: HomeAssistant, rt: FirewallRuntime) -> None:
     """Idempotent end of one entry lifetime. The state object stays put.
 
-    Resets trust, flags and the blocked-today count, stops the block log,
-    closes both readers, deletes this integration's Repairs issues and retires
-    the unlock manager (revoking every grant). Every step is safe to repeat.
+    Resets trust, flags and the blocked-today count, detaches the front door,
+    stops the block log, closes both readers, deletes this integration's Repairs
+    issues and retires the unlock manager (revoking every grant). Every step is
+    safe to repeat.
     """
     rt.reset_flags()
+    if rt.door is not None:
+        rt.door.detach()
     rt.settings = build_safe_settings({})
     rt.options_seen = None
     rt.stats = BlockStats()
@@ -338,6 +345,7 @@ def _create_state(hass: HomeAssistant, entry: ConfigEntry) -> FirewallRuntime:
         block_log=BlockLog(directory / BLOCK_LOG_FILE),
         jail=Jail(jail_store(hass)),
         threat=ThreatLists(hass, directory / "threatlists", threat_store(hass)),
+        door=FrontDoor(hass),
     )
     hass.data[DOMAIN] = rt
 
@@ -375,6 +383,11 @@ def _create_state(hass: HomeAssistant, entry: ConfigEntry) -> FirewallRuntime:
             found[1].async_create_background_task(
                 hass, _async_sync_lists(hass), "ha_firewall threat lists sync"
             )
+        async_reconcile(hass)
+
+    @callback
+    def _cloud_remote_update(_data: Any) -> None:
+        async_reconcile(hass)
 
     @callback
     def _lists_changed() -> None:
@@ -395,6 +408,7 @@ def _create_state(hass: HomeAssistant, entry: ConfigEntry) -> FirewallRuntime:
             await hass.async_add_executor_job(thread.join, BLOCK_LOG_FLUSH_TIMEOUT)
 
     async_dispatcher_connect(hass, SIGNAL_CONFIG_ENTRY_CHANGED, _entry_changed)
+    async_dispatcher_connect(hass, SIGNAL_CLOUD_REMOTE_UPDATE, _cloud_remote_update)
     rt.asn_db.async_add_listener(_asn_changed)
     if rt.threat is not None:
         rt.threat.async_add_listener(_lists_changed)
@@ -446,6 +460,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: FirewallConfigEntry) -> 
         )
     rt.sync_block_log()
     entry.runtime_data = rt
+    async_reconcile(hass)
 
     if not hass.data.get(VIEW_REGISTERED_KEY):
         hass.http.register_view(UnlockView)

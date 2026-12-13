@@ -9,11 +9,13 @@
           "allowed_asns": "Networks (AS numbers) that bypass the country filter",
           "trusted_networks": "Trusted networks (IP or CIDR)",
           "unlock_minutes": "Emergency unlock duration (minutes)",
-          "jail_days": "Jail duration (days)"
+          "jail_days": "Jail duration (days)",
+          "front_door_country": "Apply the country filter at the Nabu Casa front door"
         },
         "data_description": {
           "allowed_asns": "For example AS1136 for your mobile carrier. Addresses in these networks pass the country filter even when their location is wrong; the login page stays blocked for them. Avoid cloud and hosting networks.",
-          "jail_days": "How long an address stays jailed after repeated requests for paths Home Assistant never serves (only while the Tripwire switch is on). 0 = permanent. Changes apply to new entries only."
+          "jail_days": "How long an address stays jailed after repeated requests for paths Home Assistant never serves (only while the Tripwire switch is on). 0 = permanent. Changes apply to new entries only.",
+          "front_door_country": "Blocks Remote UI connections from countries that are not allowed before Home Assistant's TLS handshake. Warning: from abroad the unlock page is then unreachable over Nabu Casa; use a direct connection or another network."
         }
       },
       "totp": {
@@ -52,11 +54,13 @@
           "allowed_asns": "Networks (AS numbers) that bypass the country filter",
           "trusted_networks": "Trusted networks (IP or CIDR)",
           "unlock_minutes": "Emergency unlock duration (minutes)",
-          "jail_days": "Jail duration (days)"
+          "jail_days": "Jail duration (days)",
+          "front_door_country": "Apply the country filter at the Nabu Casa front door"
         },
         "data_description": {
           "allowed_asns": "For example AS1136 for your mobile carrier. Addresses in these networks pass the country filter even when their location is wrong; the login page stays blocked for them. Avoid cloud and hosting networks.",
-          "jail_days": "How long an address stays jailed after repeated requests for paths Home Assistant never serves (only while the Tripwire switch is on). 0 = permanent. Changes apply to new entries only."
+          "jail_days": "How long an address stays jailed after repeated requests for paths Home Assistant never serves (only while the Tripwire switch is on). 0 = permanent. Changes apply to new entries only.",
+          "front_door_country": "Blocks Remote UI connections from countries that are not allowed before Home Assistant's TLS handshake. Warning: from abroad the unlock page is then unreachable over Nabu Casa; use a direct connection or another network."
         }
       },
       "threat_lists": {
@@ -110,6 +114,9 @@
       "threat_lists": {
         "name": "Threat lists"
       },
+      "front_door": {
+        "name": "Front door"
+      },
       "log_blocked": {
         "name": "Log blocked requests"
       }
@@ -152,6 +159,10 @@
     "abuseipdb_key_invalid": {
       "title": "HA Firewall: AbuseIPDB key refused",
       "description": "AbuseIPDB refused the API key. The AbuseIPDB list is no longer refreshed until you enter a valid key under Configure → Threat lists."
+    },
+    "front_door_unavailable": {
+      "title": "Front door could not attach",
+      "description": "The Nabu Casa Remote UI connection has an unexpected internal structure (probably after a Home Assistant Cloud update), so the front door is not active. The firewall still protects every HTTP request. Turn the front door switch off to dismiss this, and check for an HA Firewall update."
     }
   },
   "services": {

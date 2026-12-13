@@ -10,7 +10,7 @@ import json
 import logging
 from pathlib import Path
 import time
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from aiohttp import web
 from homeassistant.components.http import HomeAssistantView
@@ -34,6 +34,7 @@ from homeassistant.exceptions import ServiceValidationError, Unauthorized
 from homeassistant.helpers import entity_registry as er
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers.dispatcher import DATA_DISPATCHER, async_dispatcher_send
 from homeassistant.helpers.restore_state import async_get as async_get_restore
 from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
@@ -49,6 +50,8 @@ from pytest_homeassistant.common import (
     mock_restore_cache_with_extra_data,
 )
 import pytest
+from snitun.client.access_list import AccessList, AccessListAction
+from snitun.client.connector import TransportConnector
 
 from custom_components import ha_firewall as module
 from custom_components.ha_firewall import build_safe_settings, build_settings
@@ -69,6 +72,7 @@ from custom_components.ha_firewall.const import (
     GEOIP_URL,
     ISSUE_ABUSEIPDB_KEY,
     ISSUE_ASN,
+    ISSUE_FRONT_DOOR_UNAVAILABLE,
     ISSUE_GEOIP,
     ISSUE_HOOK,
     ISSUE_HOSTING_ASN,
@@ -76,6 +80,7 @@ from custom_components.ha_firewall.const import (
     ISSUE_THREAT_LIST_UNAVAILABLE,
     ISSUE_THRESHOLD,
 )
+from custom_components.ha_firewall.frontdoor import FrontDoor
 from custom_components.ha_firewall.geoip import ASN, COUNTRY, GeoIPDatabase
 from custom_components.ha_firewall.jail import STORE_KEY
 from custom_components.ha_firewall.runtime import active
@@ -90,6 +95,7 @@ from custom_components.ha_firewall.unlock import (
     UnlockResult,
     secret_id,
 )
+from tests.conftest import _fake_cloud
 
 # Captured at import time, before the autouse fixture patches the class.
 _REAL_ASYNC_UPDATE = GeoIPDatabase.async_update
@@ -107,6 +113,7 @@ METHOD_FILTER = "switch.ha_firewall_method_filter"
 LOG_BLOCKED = "switch.ha_firewall_log_blocked_requests"
 TRIPWIRE = "switch.ha_firewall_tripwire"
 THREAT_LISTS = "switch.ha_firewall_threat_lists"
+FRONT_DOOR = "switch.ha_firewall_front_door"
 BLOCKED = "sensor.ha_firewall_blocked_today"
 # Literal, not the production constant: aiohttp's own 405 uses a different value.
 ALLOW_LITERAL = "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS"
@@ -316,7 +323,15 @@ async def test_switches_admin_only(
     assert rt.country_filter is True
 
     registry = er.async_get(hass)
-    for entity_id in (LOGIN_LOCK, COUNTRY_FILTER, METHOD_FILTER, LOG_BLOCKED, TRIPWIRE, THREAT_LISTS):
+    for entity_id in (
+        LOGIN_LOCK,
+        COUNTRY_FILTER,
+        METHOD_FILTER,
+        LOG_BLOCKED,
+        TRIPWIRE,
+        THREAT_LISTS,
+        FRONT_DOOR,
+    ):
         assert registry.async_get(entity_id).entity_category is EntityCategory.CONFIG
 
 
@@ -578,6 +593,7 @@ async def test_hook_failed_issue(hass: HomeAssistant) -> None:
     assert hass.states.get(LOGIN_LOCK).state == STATE_UNAVAILABLE
     assert hass.states.get(COUNTRY_FILTER).state == STATE_UNAVAILABLE
     assert hass.states.get(METHOD_FILTER).state == STATE_UNAVAILABLE
+    assert hass.states.get(FRONT_DOOR).state == STATE_UNAVAILABLE
 
     # A later reload that succeeds clears the issue and the switches recover.
     assert await hass.config_entries.async_reload(entry.entry_id)
@@ -3442,3 +3458,165 @@ async def test_remove_deletes_threat_list_data(hass: HomeAssistant, hass_storage
     await hass.async_block_till_done()
     assert LISTS_STORE_KEY not in hass_storage
     assert rt.threat.selection == frozenset()
+
+
+# --- front door wiring ---------------------------------------------------------
+
+
+def _connector(hass: HomeAssistant, access_list: object | None = None) -> TransportConnector:
+    connector = TransportConnector(MagicMock(), MagicMock())
+    if access_list is not None:
+        connector._access_list = access_list  # noqa: SLF001
+    _fake_cloud(hass, connector)
+    return connector
+
+
+def _jail_global(rt) -> None:
+    addr = ip_address("8.8.8.8")
+    now = dt_util.utcnow()
+    rt.tripwire = True
+    rt.jail.hit(addr, category="env", country=None, days=30, now=now)
+    rt.jail.hit(addr, category="env", country=None, days=30, now=now)
+
+
+async def test_front_door_off_installs_nothing(hass: HomeAssistant) -> None:
+    """After setup the door exists, the switch is off, and nothing is attached."""
+    connector = _connector(hass)
+    await _setup(hass)
+    rt = hass.data[DOMAIN]
+    assert isinstance(rt.door, FrontDoor)
+    assert rt.front_door is False
+    assert hass.states.get(FRONT_DOOR).state == STATE_OFF
+    assert connector._access_list is None  # noqa: SLF001
+
+
+async def test_front_door_switch_installs_and_stays_permissive_when_off(
+    hass: HomeAssistant,
+) -> None:
+    """On attaches the policy; off leaves it installed but every address is allowed."""
+    connector = _connector(hass)
+    await _setup(hass)
+    rt = hass.data[DOMAIN]
+    await hass.services.async_call(
+        "switch", "turn_on", {"entity_id": FRONT_DOOR}, blocking=True
+    )
+    assert connector._access_list is rt.door.policy  # noqa: SLF001
+    _jail_global(rt)
+    assert connector._access_list.check_policy(ip_address("8.8.8.8")) is False  # noqa: SLF001
+    await hass.services.async_call(
+        "switch", "turn_off", {"entity_id": FRONT_DOOR}, blocking=True
+    )
+    assert connector._access_list is rt.door.policy  # noqa: SLF001
+    assert connector._access_list.check_policy(ip_address("8.8.8.8")) is True  # noqa: SLF001
+
+
+async def test_cloud_remote_update_moves_the_policy(hass: HomeAssistant) -> None:
+    """A replaced connector receives the policy when the cloud signal fires."""
+    _connector(hass)
+    await _setup(hass)
+    rt = hass.data[DOMAIN]
+    await hass.services.async_call(
+        "switch", "turn_on", {"entity_id": FRONT_DOOR}, blocking=True
+    )
+    replacement = _connector(hass)
+    async_dispatcher_send(hass, "cloud_remote_update", {"x": 1})
+    assert replacement._access_list is rt.door.policy  # noqa: SLF001
+
+
+async def test_reload_keeps_the_front_door_disable_detaches(hass: HomeAssistant) -> None:
+    """Reload keeps enforcing; disable restores the foreign list and drops the issue."""
+    foreign = AccessList(AccessListAction.BLOCK)
+    connector = _connector(hass, foreign)
+    entry = await _setup(hass)
+    rt = hass.data[DOMAIN]
+    await hass.services.async_call(
+        "switch", "turn_on", {"entity_id": FRONT_DOOR}, blocking=True
+    )
+    assert connector._access_list is rt.door.policy  # noqa: SLF001
+    await hass.services.async_call(
+        "switch", "turn_on", {"entity_id": TRIPWIRE}, blocking=True
+    )
+    _jail_global(rt)
+    assert connector._access_list.check_policy(ip_address("8.8.8.8")) is False  # noqa: SLF001
+
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert hass.data[DOMAIN] is rt
+    assert rt.front_door is True
+    assert connector._access_list is rt.door.policy  # noqa: SLF001
+    assert connector._access_list.check_policy(ip_address("8.8.8.8")) is False  # noqa: SLF001
+
+    ir.async_create_issue(
+        hass,
+        DOMAIN,
+        ISSUE_FRONT_DOOR_UNAVAILABLE,
+        is_fixable=False,
+        severity=ir.IssueSeverity.WARNING,
+        translation_key=ISSUE_FRONT_DOOR_UNAVAILABLE,
+    )
+    assert _issue(hass, ISSUE_FRONT_DOOR_UNAVAILABLE) is not None
+    await hass.config_entries.async_set_disabled_by(entry.entry_id, ConfigEntryDisabler.USER)
+    await hass.async_block_till_done()
+    assert connector._access_list is foreign  # noqa: SLF001
+    assert rt.front_door is False
+    assert _issue(hass, ISSUE_FRONT_DOOR_UNAVAILABLE) is None
+
+
+async def test_unexpected_connector_shape_repairs_until_the_signal(
+    hass: HomeAssistant,
+) -> None:
+    """A non-list on the connector raises the Repairs issue; a fixed shape clears it."""
+    await _setup(hass)
+    rt = hass.data[DOMAIN]
+    bad = _connector(hass, "x")
+    await hass.services.async_call(
+        "switch", "turn_on", {"entity_id": FRONT_DOOR}, blocking=True
+    )
+    assert bad._access_list == "x"  # noqa: SLF001
+    assert _issue(hass, ISSUE_FRONT_DOOR_UNAVAILABLE) is not None
+    good = _connector(hass)
+    async_dispatcher_send(hass, "cloud_remote_update", {"x": 1})
+    assert good._access_list is rt.door.policy  # noqa: SLF001
+    assert _issue(hass, ISSUE_FRONT_DOOR_UNAVAILABLE) is None
+
+
+async def test_front_door_switch_restores(hass: HomeAssistant) -> None:
+    """The front-door switch restores its last on/off state."""
+    mock_restore_cache(hass, [State(FRONT_DOOR, STATE_ON)])
+    await _setup(hass)
+    assert hass.states.get(FRONT_DOOR).state == STATE_ON
+    assert hass.data[DOMAIN].front_door is True
+
+
+async def test_front_door_switch_rejects_non_admin(
+    hass: HomeAssistant,
+) -> None:
+    """Ordinary users cannot toggle the front door; a call with no user can."""
+    await _setup(hass)
+    rt = hass.data[DOMAIN]
+    user_group = await hass.auth.async_get_group(GROUP_ID_USER)
+    user = MockUser(groups=[user_group]).add_to_hass(hass)
+    with pytest.raises(Unauthorized):
+        await hass.services.async_call(
+            "switch",
+            "turn_on",
+            {"entity_id": FRONT_DOOR},
+            blocking=True,
+            context=Context(user_id=user.id),
+        )
+    assert rt.front_door is False
+    await hass.services.async_call(
+        "switch", "turn_on", {"entity_id": FRONT_DOOR}, blocking=True
+    )
+    assert rt.front_door is True
+
+
+async def test_one_cloud_remote_update_listener(hass: HomeAssistant) -> None:
+    """Setup registers the cloud signal once; reloads do not add another."""
+    entry = await _setup(hass)
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    listeners = hass.data[DATA_DISPATCHER].get("cloud_remote_update", {})
+    assert len(listeners) == 1
