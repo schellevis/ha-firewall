@@ -22,9 +22,12 @@ import pytest
 
 from custom_components.ha_firewall.const import (
     CONF_ALLOWED_ASNS,
+    CONF_ABUSEIPDB_KEY,
     CONF_ALLOWED_COUNTRIES,
+    CONF_IPSUM_MIN_SCORE,
     CONF_JAIL_DAYS,
     CONF_LOG_BLOCKED,
+    CONF_THREAT_LISTS,
     CONF_TOTP_SECRET,
     CONF_TRUSTED_NETWORKS,
     CONF_UNLOCK_ID,
@@ -46,9 +49,15 @@ USER_INPUT = {
 @pytest.fixture(autouse=True)
 def _no_network():
     """The GeoIP download never touches the network."""
-    with patch(
-        "custom_components.ha_firewall.geoip.GeoIPDatabase.async_update",
-        AsyncMock(return_value=False),
+    with (
+        patch(
+            "custom_components.ha_firewall.geoip.GeoIPDatabase.async_update",
+            AsyncMock(return_value=False),
+        ),
+        patch(
+            "custom_components.ha_firewall.threatlists.ThreatLists.async_refresh",
+            AsyncMock(),
+        ),
     ):
         yield
 
@@ -215,7 +224,12 @@ async def test_options_menu(hass: HomeAssistant) -> None:
     entry = await _entry(hass)
     result = await hass.config_entries.options.async_init(entry.entry_id)
     assert result["type"] is FlowResultType.MENU
-    assert result["menu_options"] == ["settings", "check_connection", "reset_unlock"]
+    assert result["menu_options"] == [
+        "settings",
+        "threat_lists",
+        "check_connection",
+        "reset_unlock",
+    ]
 
 
 async def test_options_settings_in_place(hass: HomeAssistant) -> None:
@@ -785,3 +799,115 @@ async def test_check_connection_jail_keys_without_runtime(hass: HomeAssistant) -
     ph = flow._connection_placeholders()
     for key in ("tripwire", "jailed", "jail_category", "jail_since", "jail_until"):
         assert ph[key] == "—"
+
+
+# --- threat lists options --------------------------------------------------------
+
+KEY = "test-key-0123456789"
+CHECK_URL = "https://api.abuseipdb.com/api/v2/check"
+
+
+async def _open_lists(hass: HomeAssistant, entry):
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    assert "threat_lists" in result["menu_options"]
+    return await hass.config_entries.options.async_configure(
+        result["flow_id"], {"next_step_id": "threat_lists"}
+    )
+
+
+async def test_threat_lists_step_defaults_and_save(hass: HomeAssistant) -> None:
+    entry = await _entry(hass)
+    result = await _open_lists(hass, entry)
+    defaults = {str(k): k.default() for k in result["data_schema"].schema if callable(getattr(k, "default", None))}
+    assert defaults[CONF_THREAT_LISTS] == []
+    assert defaults[CONF_IPSUM_MIN_SCORE] == 2
+    assert CONF_ABUSEIPDB_KEY not in defaults or defaults[CONF_ABUSEIPDB_KEY] == ""
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {CONF_THREAT_LISTS: ["ipsum", "blocklist_de"], CONF_IPSUM_MIN_SCORE: 1}
+    )
+    await hass.async_block_till_done()
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert entry.options[CONF_THREAT_LISTS] == ["blocklist_de", "ipsum"]
+    assert entry.options[CONF_IPSUM_MIN_SCORE] == 1
+    assert entry.options[CONF_ALLOWED_COUNTRIES] == ["NL"]  # settings kept
+
+
+async def test_abuseipdb_requires_a_key(hass: HomeAssistant) -> None:
+    entry = await _entry(hass)
+    result = await _open_lists(hass, entry)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {CONF_THREAT_LISTS: ["abuseipdb"], CONF_ABUSEIPDB_KEY: ""}
+    )
+    assert result["errors"] == {"base": "abuseipdb_key_required"}
+
+
+@pytest.mark.parametrize(
+    ("status", "error"), [(401, "invalid_api_key"), (403, "invalid_api_key"), (500, "abuseipdb_unreachable")]
+)
+async def test_abuseipdb_key_checked(hass, aioclient_mock, status, error) -> None:
+    entry = await _entry(hass)
+    aioclient_mock.get(CHECK_URL, status=status)
+    result = await _open_lists(hass, entry)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {CONF_THREAT_LISTS: ["abuseipdb"], CONF_ABUSEIPDB_KEY: KEY}
+    )
+    assert result["errors"] == {"base": error}
+    assert KEY not in str(result)
+
+
+async def test_valid_key_saved_and_never_prefilled(hass, aioclient_mock) -> None:
+    entry = await _entry(hass)
+    aioclient_mock.get(CHECK_URL, json={"data": {"ipAddress": "8.8.8.8"}})
+    result = await _open_lists(hass, entry)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {CONF_THREAT_LISTS: ["abuseipdb"], CONF_ABUSEIPDB_KEY: KEY}
+    )
+    await hass.async_block_till_done()
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert entry.options[CONF_ABUSEIPDB_KEY] == KEY
+    _m, url, _d, headers = aioclient_mock.mock_calls[0]
+    assert headers["Key"] == KEY and str(url).startswith(CHECK_URL)
+    # Reopen: the key is not shown; submitting empty keeps it without a new check.
+    result = await _open_lists(hass, entry)
+    assert KEY not in str(result)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {CONF_THREAT_LISTS: ["abuseipdb"], CONF_ABUSEIPDB_KEY: ""}
+    )
+    await hass.async_block_till_done()
+    assert entry.options[CONF_ABUSEIPDB_KEY] == KEY
+    assert aioclient_mock.call_count == 1
+
+
+async def test_settings_step_keeps_threat_list_options(hass: HomeAssistant) -> None:
+    entry = await _entry(hass)
+    hass.config_entries.async_update_entry(
+        entry, options={**entry.options, CONF_THREAT_LISTS: ["ipsum"], CONF_ABUSEIPDB_KEY: KEY}
+    )
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {"next_step_id": "settings"}
+    )
+    result = await hass.config_entries.options.async_configure(result["flow_id"], USER_INPUT)
+    await hass.async_block_till_done()
+    assert entry.options[CONF_THREAT_LISTS] == ["ipsum"]
+    assert entry.options[CONF_ABUSEIPDB_KEY] == KEY
+
+
+async def test_check_connection_reports_lists(hass: HomeAssistant) -> None:
+    entry = await _entry(hass)
+    rt = hass.data[DOMAIN]
+    rt.geoip = _FakeGeoIP({"45.155.205.233": "NL"})
+
+    class _Lists:
+        def lookup_id(self, ip):
+            return "ipsum" if str(ip) == "45.155.205.233" else None
+
+        def listed_ids(self, ip):
+            return ("blocklist_de", "ipsum") if str(ip) == "45.155.205.233" else ()
+
+    rt.threat = _Lists()
+    ph = await _check_placeholders(hass, entry, "45.155.205.233")
+    assert ph["threat_lists"] == "✅" and ph["listed"] == "blocklist_de, ipsum"
+    assert ph["access_result"] == "⛔"
+    ph = await _check_placeholders(hass, entry, "34.77.83.205")
+    assert ph["listed"] == "—"

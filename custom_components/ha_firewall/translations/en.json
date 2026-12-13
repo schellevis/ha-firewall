@@ -40,6 +40,7 @@
         "title": "HA Firewall options",
         "menu_options": {
           "settings": "Settings",
+          "threat_lists": "Threat lists",
           "check_connection": "Check my connection",
           "reset_unlock": "Reset emergency unlock"
         }
@@ -58,9 +59,21 @@
           "jail_days": "How long an address stays jailed after repeated requests for paths Home Assistant never serves (only while the Tripwire switch is on). 0 = permanent. Changes apply to new entries only."
         }
       },
+      "threat_lists": {
+        "title": "Threat lists",
+        "description": "Optional downloaded lists of recently reported attacking addresses. A listed address gets a 403, except from your local or trusted networks and while it is unlocked. Nothing is downloaded until you select a list. Lists catch recently reported attackers; scanners that rotate cloud addresses are better caught by the Tripwire switch (jail). AbuseIPDB needs your own free API key (abuseipdb.com → Account → API); it is stored in Home Assistant's configuration and sent only to AbuseIPDB.",
+        "data": {
+          "threat_lists": "Lists",
+          "abuseipdb_key": "AbuseIPDB API key (leave empty to keep the current key)",
+          "ipsum_min_score": "IPsum minimum score"
+        },
+        "data_description": {
+          "ipsum_min_score": "Number of independent blocklists an address must be on. 2 is the default; 1 is aggressive (about four times as many addresses, more false positives)."
+        }
+      },
       "check_connection": {
         "title": "Check my connection",
-        "description": "What the firewall sees and decides for the browser you are using now. Nothing is changed.\n\n**IP address:** `{ip}`\n**Country:** {country} (database: {geoip}; allowed: {allowed})\n**Network:** {asn} (AS database: {asn_db}; on the AS allowlist: {asn_allowed})\n\nLocal network: {local}\nTrusted network: {trusted}\nTemporarily unlocked: {unlocked}\n\nLogin lock on: {login_lock}\nCountry filter on: {country_filter}\nTripwire on: {tripwire}\nJailed: {jailed} (category {jail_category}, since {jail_since}, until {jail_until})\n\n**Login page reachable from here:** {login_result}\n**Rest of Home Assistant reachable from here:** {access_result}\n\nCountry — means the database does not know this address (for example Tailscale/CGNAT 100.64.0.0/10 or a VPN or custom Docker subnet). If this is your own network and it is blocked, add it to the trusted networks under Settings. The IP address is the one Home Assistant sees: behind a reverse proxy or Docker port mapping that may be the proxy, not you. Network — means the AS is unknown or the AS database is not loaded; it is only downloaded while the AS allowlist is not empty. To find your carrier's AS number, look up your public address with a whois/ASN lookup service while connected through that carrier."
+        "description": "What the firewall sees and decides for the browser you are using now. Nothing is changed.\n\n**IP address:** `{ip}`\n**Country:** {country} (database: {geoip}; allowed: {allowed})\n**Network:** {asn} (AS database: {asn_db}; on the AS allowlist: {asn_allowed})\n\nLocal network: {local}\nTrusted network: {trusted}\nTemporarily unlocked: {unlocked}\n\nLogin lock on: {login_lock}\nCountry filter on: {country_filter}\nTripwire on: {tripwire}\nJailed: {jailed} (category {jail_category}, since {jail_since}, until {jail_until})\nThreat lists on: {threat_lists}\nOn lists: {listed}\n\n**Login page reachable from here:** {login_result}\n**Rest of Home Assistant reachable from here:** {access_result}\n\nCountry — means the database does not know this address (for example Tailscale/CGNAT 100.64.0.0/10 or a VPN or custom Docker subnet). If this is your own network and it is blocked, add it to the trusted networks under Settings. The IP address is the one Home Assistant sees: behind a reverse proxy or Docker port mapping that may be the proxy, not you. Network — means the AS is unknown or the AS database is not loaded; it is only downloaded while the AS allowlist is not empty. To find your carrier's AS number, look up your public address with a whois/ASN lookup service while connected through that carrier."
       },
       "reset_unlock": {
         "title": "Reset emergency unlock",
@@ -74,7 +87,10 @@
       "invalid_network": "One of the trusted networks is not a valid IP address or CIDR network.",
       "invalid_asn": "One of the AS numbers is not valid. Use a number such as 1136 or AS1136.",
       "no_countries": "Select at least one allowed country.",
-      "invalid_code": "Invalid code. Try again."
+      "invalid_code": "Invalid code. Try again.",
+      "abuseipdb_key_required": "Enter your AbuseIPDB API key to use the AbuseIPDB list.",
+      "invalid_api_key": "AbuseIPDB refused this API key.",
+      "abuseipdb_unreachable": "AbuseIPDB could not be reached to check the key. Try again later."
     }
   },
   "entity": {
@@ -164,6 +180,15 @@
     },
     "invalid_ip": {
       "message": "Give one valid IP address, or set all."
+    }
+  },
+  "selector": {
+    "threat_list": {
+      "options": {
+        "abuseipdb": "AbuseIPDB (own API key, top 10 000)",
+        "blocklist_de": "blocklist.de (all attacks, last 48 hours)",
+        "ipsum": "IPsum (aggregate of public blocklists)"
+      }
     }
   }
 }
