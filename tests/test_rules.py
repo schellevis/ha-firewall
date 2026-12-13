@@ -1,6 +1,6 @@
 """Tests for the pure decision rules."""
 
-from ipaddress import IPv6Network, ip_address
+from ipaddress import IPv6Network, ip_address, ip_network
 from pathlib import Path
 
 import pytest
@@ -777,3 +777,129 @@ def test_source_key_drops_ipv6_scope(raw: str) -> None:
     key = source_key(ip_address(raw))
     assert key == IPv6Network("2a01:4f8:1:2::/64")
     assert str(key) == "2a01:4f8:1:2::/64"
+
+
+# --- jail and tripwire rows ---------------------------------------------------
+
+SCANNER = "34.77.83.204"
+
+
+def _decide(**overrides) -> Decision:
+    args = {
+        "remote": SCANNER,
+        "path": "/",
+        "trusted": (),
+        "is_unlocked": lambda _ip: False,
+        "login_lock": True,
+        "country_filter": True,
+        "lookup_country": lambda _ip: "nl",
+        "allowed_countries": frozenset({"NL"}),
+        "tripwire": True,
+        "is_jailed": lambda _ip: False,
+    }
+    args.update(overrides)
+    return decide(**args)
+
+
+def _never(_ip: object) -> bool:
+    raise AssertionError("must not be consulted")
+
+
+def test_tripwire_path_is_blocked() -> None:
+    assert _decide(path="/.env") == Decision(False, Rule.TRIPWIRE, "NL")
+
+
+def test_jailed_client_is_blocked_everywhere() -> None:
+    for path in ("/", "/api/states", "/auth/login_flow"):
+        assert _decide(path=path, is_jailed=lambda _ip: True) == Decision(
+            False, Rule.JAILED, "NL"
+        )
+
+
+def test_jailed_takes_precedence_over_tripwire() -> None:
+    assert _decide(path="/.env", is_jailed=lambda _ip: True).rule is Rule.JAILED
+
+
+def test_rows_off_with_the_switch() -> None:
+    assert _decide(path="/.env", tripwire=False, is_jailed=_never) == Decision(
+        True, None, "NL"
+    )
+
+
+def test_unlocked_client_is_never_jailed_or_tripped() -> None:
+    assert _decide(
+        path="/.env", is_unlocked=lambda _ip: True, is_jailed=_never
+    ) == Decision(True)
+
+
+def test_unlock_path_and_method_filter_precede_the_jail() -> None:
+    assert _decide(
+        path="/api/ha_firewall/unlock/abc", is_jailed=lambda _ip: True
+    ) == Decision(True)
+    assert _decide(
+        path="/.env", method="TRACE", method_filter=True, is_jailed=lambda _ip: True
+    ) == Decision(False, Rule.METHOD)
+
+
+@pytest.mark.parametrize("remote", ["192.168.1.5", "127.0.0.1", "100.64.1.1", "203.0.113.5"])
+def test_local_and_non_global_clients_never_reach_the_rows(remote: str) -> None:
+    decision = _decide(remote=remote, path="/.env", is_jailed=_never)
+    assert decision.rule not in (Rule.JAILED, Rule.TRIPWIRE)
+
+
+def test_trusted_client_never_reaches_the_rows() -> None:
+    decision = _decide(
+        path="/.env",
+        trusted=(ip_network("34.77.83.0/24"),),
+        is_jailed=_never,
+    )
+    assert decision == Decision(True)
+
+
+def test_unidentified_client_never_reaches_the_rows() -> None:
+    """A mixed forwarded chain is unidentified: country row (unknown) decides."""
+    decision = _decide(
+        remote="127.0.0.1",
+        forwarded_for=[SCANNER, "127.0.0.1"],
+        path="/.env",
+        is_jailed=_never,
+    )
+    assert decision == Decision(False, Rule.COUNTRY, None)
+
+
+def test_rows_without_country_lookup() -> None:
+    assert _decide(path="/.env", lookup_country=None) == Decision(
+        False, Rule.TRIPWIRE, None
+    )
+
+
+def test_check_reports_jailed() -> None:
+    result = check(
+        remote=SCANNER,
+        trusted=(),
+        is_unlocked=lambda _ip: False,
+        login_lock=True,
+        country_filter=True,
+        lookup_country=lambda _ip: "NL",
+        allowed_countries=frozenset({"NL"}),
+        tripwire=True,
+        is_jailed=lambda _ip: True,
+    )
+    assert result.jailed is True
+    assert result.access == Decision(False, Rule.JAILED, "NL")
+    assert result.login == Decision(False, Rule.JAILED, "NL")
+
+
+def test_check_never_looks_up_non_global_clients() -> None:
+    result = check(
+        remote="100.64.1.2",
+        trusted=(),
+        is_unlocked=lambda _ip: False,
+        login_lock=True,
+        country_filter=True,
+        lookup_country=lambda _ip: None,
+        allowed_countries=frozenset({"NL"}),
+        tripwire=True,
+        is_jailed=_never,
+    )
+    assert result.jailed is False
