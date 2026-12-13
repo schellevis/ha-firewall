@@ -108,6 +108,109 @@ def _finish():
     return 1 if failed else 0
 
 
+def frontdoor_stage(nl_ip, jail_ip, fernet, access):
+    """Real FrontDoorPolicy through snitun, after the direct-path jail stage."""
+    sh("docker", "cp", os.path.join(HERE, "frontdoor", "tls_client.py"), "hafw-e2e-client:/e2e/tls_client.py")
+
+    def tls_call(src):
+        out = sh("docker", "exec", "hafw-e2e-client", "python", "/e2e/tls_client.py",
+                 "10.231.78.30", "8443", src, "hafw-proto.local", "/api/hafw_proto/whoami")
+        try:
+            res = json.loads(out)
+        except json.JSONDecodeError:
+            res = {"tls": False, "status": None, "body": "", "error": "JSONDecodeError"}
+        LOG.append(red(f"tls({src}) -> tls={res.get('tls')} status={res.get('status')} error={res.get('error')}"))
+        return res
+
+    def proto_stats(probe_ip=""):
+        path = "/api/hafw_proto/stats" + (f"?probe={probe_ip}" if probe_ip else "")
+        res = host("GET", path)
+        return json.loads(res["body"]) if res["status"] == 200 else {}
+
+    def seen_remote(result):
+        if not result.get("body"):
+            return {}
+        try:
+            return json.loads(result["body"])
+        except json.JSONDecodeError:
+            return {}
+
+    # Fernet stays off the docker exec argument list (secret_body).
+    r = host("POST", "/api/hafw_proto/setup", "json",
+             {"server": "10.231.78.30", "port": 8443, "fernet": fernet,
+              "mode": "real", "denied": jail_ip},
+             secret_body=True)
+    body = json.loads(r["body"]) if r["status"] == 200 else {}
+    expect("front door setup connected", r["status"] == 200 and body.get("ok") is True, body)
+    stats = proto_stats()
+    expect("front door off installs nothing", stats.get("policy") == "NoneType", stats)
+
+    r = host("POST", "/api/services/switch/turn_on", "json",
+             {"entity_id": "switch.ha_firewall_front_door"}, bearer=access)
+    expect("front door switched on", r["status"] == 200, r)
+    stats = proto_stats()
+    expect("front door on installs FrontDoorPolicy", stats.get("policy") == "FrontDoorPolicy", stats)
+
+    allowed = tls_call(nl_ip)
+    seen = seen_remote(allowed)
+    expect("front door: allowed NL reaches HA as the PROXY address",
+           allowed.get("tls") is True and allowed.get("status") == 200 and seen.get("remote") == nl_ip, allowed)
+
+    r = host("POST", "/api/services/switch/turn_on", "json",
+             {"entity_id": "switch.ha_firewall_tripwire"}, bearer=access)
+    expect("front door: tripwire on for a fresh address", r["status"] == 200, r)
+    r = client("GET", "/.env", xff=jail_ip)
+    expect("front door: first tripwire hit on the fresh address", r["status"] == 403, r)
+    r = client("GET", "/.git/HEAD", xff=jail_ip)
+    expect("front door: second tripwire hit on the fresh address", r["status"] == 403, r)
+    f0 = proto_stats().get("factory_calls")
+    denied = tls_call(jail_ip)
+    expect("front door: jailed address never completes TLS",
+           denied.get("tls") is False and denied.get("status") is None, denied)
+    expect("front door: jailed address did not call the protocol factory",
+           proto_stats().get("factory_calls") == f0, f0)
+    time.sleep(11)
+    st = json.loads(host("GET", "/api/states/sensor.ha_firewall_blocked_today", bearer=access)["body"])
+    expect("front door: blocked by rule door:jailed",
+           st.get("attributes", {}).get("last_rule") == "door:jailed", st.get("attributes"))
+    logtxt = subprocess.run(["docker", "logs", "hafw-e2e-ha"], capture_output=True, text=True)
+    full = logtxt.stdout + logtxt.stderr
+    expect("front door: snitun warning for the jailed address is suppressed",
+           f"Block request from {jail_ip}" not in full, "")
+
+    latency = proto_stats(nl_ip).get("latency_us")
+    LOG.append(f"front door latency_us={latency}")
+    expect("front door check_policy mean latency_us < 500",
+           type(latency) in (int, float) and latency < 500, latency)
+
+    before_id = proto_stats().get("connector_id")
+    r = host("POST", "/api/hafw_proto/recreate", "json", {})
+    info = json.loads(r["body"]) if r["status"] == 200 else {}
+    expect("front door recreate installs a new connector",
+           r["status"] == 200 and info.get("ok") is True and info.get("connector_id") != before_id, info)
+    stats = proto_stats()
+    expect("front door reinstalled after backend re-creation", stats.get("policy") == "FrontDoorPolicy", stats)
+    still = tls_call(jail_ip)
+    expect("front door: jailed address still closed after recreate", still.get("tls") is False, still)
+    again = tls_call(nl_ip)
+    seen = seen_remote(again)
+    expect("front door: NL still allowed after recreate",
+           again.get("tls") is True and again.get("status") == 200 and seen.get("remote") == nl_ip, again)
+
+    r = host("POST", "/api/services/switch/turn_off", "json",
+             {"entity_id": "switch.ha_firewall_front_door"}, bearer=access)
+    expect("front door switched off", r["status"] == 200, r)
+    opened = tls_call(jail_ip)
+    expect("front door off: jailed address reaches TLS and the HTTP jail",
+           opened.get("tls") is True and opened.get("status") == 403, opened)
+
+    r = host("POST", "/api/services/ha_firewall/jail_release", "json", {"ip": jail_ip}, bearer=access)
+    expect("front door: jail_release of the snitun probe", r["status"] == 200, r)
+    r = host("POST", "/api/services/switch/turn_off", "json",
+             {"entity_id": "switch.ha_firewall_tripwire"}, bearer=access)
+    expect("front door: tripwire switched off", r["status"] == 200, r)
+
+
 def frontdoor_gate(nl_ip, us_ip, fernet):
     """Spec §4 prototype: real snitun, plain AccessList, no ha_firewall policy."""
     versions = sh(
@@ -196,7 +299,6 @@ def frontdoor_gate(nl_ip, us_ip, fernet):
 
 def main():
     frontdoor = "--frontdoor-proto" in sys.argv
-    fernet = ""
     cleanup()
     if os.path.exists(CFG):
         shutil.rmtree(CFG)
@@ -205,34 +307,31 @@ def main():
                     ignore=shutil.ignore_patterns("__pycache__"))
     yaml = ("default_config:\n\nhttp:\n  use_x_forwarded_for: true\n  trusted_proxies:\n    - 10.231.77.20\n"
             "  ip_ban_enabled: true\n  login_attempts_threshold: 5\n\nlogger:\n  default: warning\n")
-    if frontdoor:
-        shutil.copytree(os.path.join(HERE, "frontdoor", "hafw_proto"), f"{CFG}/custom_components/hafw_proto",
-                        ignore=shutil.ignore_patterns("__pycache__"))
-        yaml += "\nhafw_proto:\n"
+    shutil.copytree(os.path.join(HERE, "frontdoor", "hafw_proto"), f"{CFG}/custom_components/hafw_proto",
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    yaml += "\nhafw_proto:\n"
     with open(CFG + "/configuration.yaml", "w") as f:
         f.write(yaml)
     sh("docker", "network", "create", "--subnet", SUBNET, NET)
     sh("docker", "create", "--name", "hafw-e2e-ha", "--network", NET, "--ip", HA_IP,
        "-e", "TZ=Europe/Amsterdam", IMAGE)
     sh("docker", "cp", CFG + "/.", "hafw-e2e-ha:/config/")
-    if frontdoor:
-        from cryptography.fernet import Fernet
-        fernet = Fernet.generate_key().decode()
-        SECRETS.add(fernet)
-        sh("docker", "network", "create", "--internal", "--subnet", "10.231.78.0/24", "hafw-e2e-door")
-        # HA joins the internal network before it is started.
-        sh("docker", "network", "connect", "--ip", "10.231.78.10", "hafw-e2e-door", "hafw-e2e-ha")
-        sh("docker", "create", "--name", "hafw-e2e-snitun", "--network", "hafw-e2e-door", "--ip", "10.231.78.30",
-           "--entrypoint", "python3", "-e", "HAFW_PROTO_FERNET", IMAGE, "/proto/snitun_server.py",
-           env={"HAFW_PROTO_FERNET": fernet})
-        # Copy into the created container before it starts; copying the directory creates /proto.
-        sh("docker", "cp", os.path.join(HERE, "frontdoor") + "/.", "hafw-e2e-snitun:/proto")
-        sh("docker", "start", "hafw-e2e-snitun")
+    from cryptography.fernet import Fernet
+    fernet = Fernet.generate_key().decode()
+    SECRETS.add(fernet)
+    sh("docker", "network", "create", "--internal", "--subnet", "10.231.78.0/24", "hafw-e2e-door")
+    # HA joins the internal network before it is started.
+    sh("docker", "network", "connect", "--ip", "10.231.78.10", "hafw-e2e-door", "hafw-e2e-ha")
+    sh("docker", "create", "--name", "hafw-e2e-snitun", "--network", "hafw-e2e-door", "--ip", "10.231.78.30",
+       "--entrypoint", "python3", "-e", "HAFW_PROTO_FERNET", IMAGE, "/proto/snitun_server.py",
+       env={"HAFW_PROTO_FERNET": fernet})
+    # Copy into the created container before it starts; copying the directory creates /proto.
+    sh("docker", "cp", os.path.join(HERE, "frontdoor") + "/.", "hafw-e2e-snitun:/proto")
+    sh("docker", "start", "hafw-e2e-snitun")
     sh("docker", "start", "hafw-e2e-ha")
     sh("docker", "run", "-d", "--name", "hafw-e2e-client", "--network", NET, "--ip", CL_IP,
        "python:3.14-slim", "sleep", "infinity")
-    if frontdoor:
-        sh("docker", "network", "connect", "--ip", "10.231.78.20", "hafw-e2e-door", "hafw-e2e-client")
+    sh("docker", "network", "connect", "--ip", "10.231.78.20", "hafw-e2e-door", "hafw-e2e-client")
     sh("docker", "exec", "hafw-e2e-client", "mkdir", "-p", "/e2e")
     sh("docker", "cp", os.path.join(HERE, "client_req.py"), "hafw-e2e-client:/e2e/client_req.py")
     ok = wait_for(lambda: host("GET", "/api/onboarding")["status"] == 200, timeout=420)
@@ -286,9 +385,13 @@ def main():
     rdr = maxminddb.open_database(f"{CFG}/ha_firewall/dbip-country-lite.mmdb")
     def cc(ip):
         rec = rdr.get(ip); return (rec or {}).get("country", {}).get("iso_code")
-    nl_ip = next(ip for ip in ("145.97.0.1", "145.100.0.1", "94.198.159.1", "185.15.58.1", "82.94.0.1") if cc(ip) == "NL")
+    nl_candidates = ("145.97.0.1", "145.100.0.1", "94.198.159.1", "185.15.58.1", "82.94.0.1")
+    nl_ip = next(ip for ip in nl_candidates if cc(ip) == "NL")
     us_ip, us_ip2, us_ip3 = "8.8.8.8", "8.8.4.4", "4.2.2.2"
-    LOG.append(f"nl_ip={nl_ip} ({cc(nl_ip)}), us_ip={us_ip} ({cc(us_ip)}), us_ip2={us_ip2} ({cc(us_ip2)}), us_ip3={us_ip3} ({cc(us_ip3)})")
+    # A second NL address so the door jail is not the address used for the allow check.
+    # A US address still jails: the tripwire row is before the country filter.
+    jail_ip = next((ip for ip in nl_candidates if ip != nl_ip and cc(ip) == "NL"), us_ip2)
+    LOG.append(f"nl_ip={nl_ip} ({cc(nl_ip)}), us_ip={us_ip} ({cc(us_ip)}), us_ip2={us_ip2} ({cc(us_ip2)}), us_ip3={us_ip3} ({cc(us_ip3)}), jail_ip={jail_ip} ({cc(jail_ip)})")
     ok = wait_for(lambda: host("GET", "/api/states/sensor.ha_firewall_blocked_today", bearer=access)["status"] == 200, timeout=60)
     expect("blocked_today sensor exists", ok)
 
@@ -372,6 +475,8 @@ def main():
     expect("NL released: API allowed again", r["status"] == 200, r)
     r = host("POST", "/api/services/switch/turn_off", "json", {"entity_id": "switch.ha_firewall_tripwire"}, bearer=access)
     expect("tripwire switched off", r["status"] == 200, r)
+
+    frontdoor_stage(nl_ip, jail_ip, fernet, access)
 
     # --- threat lists (real downloads from the HA container, one source at a time) ---
     sources = ["blocklist_de", "ipsum"] + (["abuseipdb"] if ABUSE_KEY else [])

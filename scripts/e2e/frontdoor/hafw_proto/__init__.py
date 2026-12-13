@@ -213,8 +213,9 @@ class StatsView(HomeAssistantView):
         state: _Proto = _hass(request).data[DOMAIN]
         client = state.client
         connector = client._connector if client is not None else None
+        # type(None).__name__ is "NoneType": the switch-off case installs nothing.
         policy = None
-        if connector is not None and connector._access_list is not None:
+        if connector is not None:
             policy = type(connector._access_list).__name__
         payload: dict = {
             "factory_calls": state.factory_calls,
