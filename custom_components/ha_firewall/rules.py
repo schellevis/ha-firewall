@@ -50,7 +50,13 @@ class Decision:
 
 
 def parse_ip(remote: str | None) -> IPAddress | None:
-    """Parse a remote address; None if missing or invalid. Unwraps IPv4-mapped."""
+    """Parse a remote address; None if missing, invalid or unspecified.
+
+    Unwraps IPv4-mapped IPv6. The unspecified address (``0.0.0.0``, ``::``)
+    is not a client: snitun sends every IPv6 visitor as ``0.0.0.0`` on
+    protocols below 2, so treating it as one identified client would share
+    unlock grants and jail entries between strangers (spec §0).
+    """
     if not remote:
         return None
     try:
@@ -58,7 +64,9 @@ def parse_ip(remote: str | None) -> IPAddress | None:
     except ValueError:
         return None
     if isinstance(ip, IPv6Address) and ip.ipv4_mapped is not None:
-        return ip.ipv4_mapped
+        ip = ip.ipv4_mapped
+    if ip.is_unspecified:
+        return None
     return ip
 
 

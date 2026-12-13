@@ -621,3 +621,30 @@ def test_unlock_path_precedes_method_filter() -> None:
         method="PROPFIND", method_filter=True, countries=C,
     )
     assert d.allowed and d.rule is None
+
+
+# --- unspecified addresses (spec §0) -----------------------------------------
+
+
+@pytest.mark.parametrize("remote", ["0.0.0.0", "::", "::ffff:0.0.0.0"])
+def test_parse_ip_unspecified_is_unidentified(remote: str) -> None:
+    assert parse_ip(remote) is None
+
+
+def test_unspecified_peer_is_never_unlocked() -> None:
+    """A 0.0.0.0 peer is one shared 'client': it must never use a grant."""
+
+    def unlocked(_ip: object) -> bool:
+        raise AssertionError("must not be consulted for an unidentified client")
+
+    decision = decide(
+        remote="0.0.0.0",
+        path="/api/",
+        trusted=(),
+        is_unlocked=unlocked,
+        login_lock=True,
+        country_filter=True,
+        lookup_country=lambda _ip: "NL",
+        allowed_countries=frozenset({"NL"}),
+    )
+    assert decision == Decision(False, Rule.COUNTRY, None)

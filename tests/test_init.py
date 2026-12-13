@@ -3108,3 +3108,17 @@ async def test_method_filter_connect(
         if thread is not None and thread.is_alive():
             log.stop()
             thread.join(5)
+
+
+async def test_unspecified_address_cannot_unlock(
+    hass: HomeAssistant, hass_client_no_auth
+) -> None:
+    """snitun sends IPv6 visitors as 0.0.0.0 on old protocols: never unlockable."""
+    await _setup(hass)
+    _fake_geoip(hass)
+    client = await hass_client_no_auth()
+    resp = await client.post(
+        UNLOCK_URL, data={"code": _code(SECRET)}, headers=_xff("0.0.0.0")
+    )
+    assert resp.status == 404
+    assert not hass.data[UNLOCK_MANAGER_KEY].is_unlocked(ip_address("0.0.0.0"))
