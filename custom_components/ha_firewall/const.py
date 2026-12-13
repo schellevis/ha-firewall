@@ -85,3 +85,14 @@ HOSTING_ASNS: dict[int, str] = {
     213230: "Hetzner",
     396982: "Google Cloud",
 }
+
+# Threat-intel lists (phase 2)
+CONF_THREAT_LISTS = "threat_lists"
+CONF_ABUSEIPDB_KEY = "abuseipdb_key"
+CONF_IPSUM_MIN_SCORE = "ipsum_min_score"
+DEFAULT_IPSUM_MIN_SCORE = 2
+MIN_IPSUM_SCORE = 1
+MAX_IPSUM_SCORE = 8
+ISSUE_THREAT_LIST_UNAVAILABLE = "threat_list_unavailable"
+ISSUE_THREAT_LIST_STALE = "threat_list_stale"
+ISSUE_ABUSEIPDB_KEY = "abuseipdb_key_invalid"
