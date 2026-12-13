@@ -118,7 +118,7 @@
         "name": "Threat lists"
       },
       "front_door": {
-        "name": "Front door"
+        "name": "Nabu Casa gatekeeper"
       },
       "log_blocked": {
         "name": "Log blocked requests"

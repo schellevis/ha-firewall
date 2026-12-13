@@ -3816,6 +3816,15 @@ async def test_front_door_switch_restores(hass: HomeAssistant) -> None:
     assert hass.data[DOMAIN].front_door is True
 
 
+async def test_front_door_switch_name_and_pinned_entity_id(hass: HomeAssistant) -> None:
+    """The renamed switch keeps the entity id an earlier release created."""
+    await _setup(hass)
+    state = hass.states.get(FRONT_DOOR)
+    assert state is not None
+    assert state.attributes["friendly_name"].endswith("Nabu Casa gatekeeper")
+    assert hass.states.get("switch.ha_firewall_nabu_casa_gatekeeper") is None
+
+
 async def test_front_door_switch_rejects_non_admin(
     hass: HomeAssistant,
 ) -> None:

@@ -13,6 +13,7 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
 from . import FirewallConfigEntry, device_info
+from .const import DOMAIN
 from .frontdoor import async_reconcile
 from .runtime import FirewallRuntime, active
 
@@ -43,7 +44,12 @@ async def async_setup_entry(
                 entry, runtime, "threat_lists", "threat_lists", "mdi:shield-search"
             ),
             FrontDoorSwitch(
-                entry, runtime, "front_door", "front_door", "mdi:door-closed-lock"
+                entry,
+                runtime,
+                "front_door",
+                "front_door",
+                "mdi:door-closed-lock",
+                object_id="front_door",
             ),
             BlockLogSwitch(
                 entry, runtime, "log_blocked", "log_blocked", "mdi:text-box-outline"
@@ -72,8 +78,17 @@ class FirewallSwitch(SwitchEntity, RestoreEntity):
         key: str,
         attribute: str,
         icon: str,
+        *,
+        object_id: str | None = None,
     ) -> None:
-        """Initialize the switch."""
+        """Initialize the switch.
+
+        `object_id` pins the entity id of a new install to
+        `switch.ha_firewall_<object_id>`, so renaming the switch never changes
+        the id that automations use (an existing install keeps its registry id).
+        """
+        if object_id is not None:
+            self.entity_id = f"switch.{DOMAIN}_{object_id}"
         self._runtime = runtime
         self._attribute = attribute
         self._attr_translation_key = key
