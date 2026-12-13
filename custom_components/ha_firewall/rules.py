@@ -54,6 +54,7 @@ class Rule(StrEnum):
     METHOD = "method"
     JAILED = "jailed"
     TRIPWIRE = "tripwire"
+    THREAT_LIST = "threat_list"
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,6 +64,7 @@ class Decision:
     allowed: bool
     rule: Rule | None = None
     country: str | None = None
+    source: str | None = None  # list id for Rule.THREAT_LIST
 
 
 def parse_ip(remote: str | None) -> IPAddress | None:
@@ -349,11 +351,13 @@ def decide(
     method_filter: bool = False,
     tripwire: bool = False,
     is_jailed: Callable[[IPAddress], bool] | None = None,
+    threat_lists: bool = False,
+    lookup_lists: Callable[[IPAddress], str | None] | None = None,
 ) -> Decision:
     """Decide whether a request is allowed (rows 2-11 of the decision order).
 
-    Jail and tripwire rows apply only with `tripwire` on, to an identified
-    global client.
+    Jail, tripwire and threat-list rows apply only to an identified global
+    client.
 
     An address the country filter would block is allowed when its AS number
     is on ``allowed_asns``. That lookup runs only in the would-block case.
@@ -376,6 +380,17 @@ def decide(
                 Rule.JAILED if jailed else Rule.TRIPWIRE,
                 found.upper() if found else None,
             )
+    if (
+        threat_lists
+        and lookup_lists is not None
+        and ip is not None
+        and ip.is_global
+        and (source := lookup_lists(ip)) is not None
+    ):
+        found = lookup_country(ip) if lookup_country is not None else None
+        return Decision(
+            False, Rule.THREAT_LIST, found.upper() if found else None, source
+        )
     if login_lock and is_login_path(path):
         return Decision(False, Rule.LOGIN)
     if country_filter and lookup_country is not None:
@@ -416,6 +431,7 @@ class Check:
     # Only an identified global client can be jailed; the dry run never
     # consults the jail for anyone else (spec §1).
     jailed: bool = False
+    listed: tuple[str, ...] = ()
 
 
 def check(
@@ -432,6 +448,9 @@ def check(
     allowed_asns: frozenset[int] = frozenset(),
     tripwire: bool = False,
     is_jailed: Callable[[IPAddress], bool] | None = None,
+    threat_lists: bool = False,
+    lookup_lists: Callable[[IPAddress], str | None] | None = None,
+    listed_in: Callable[[IPAddress], tuple[str, ...]] | None = None,
 ) -> Check:
     """Evaluate a client with the real `decide` for a login and an ordinary path."""
     ip = resolve_client(remote, forwarded_for, trusted)
@@ -457,6 +476,8 @@ def check(
             method_filter=False,
             tripwire=tripwire,
             is_jailed=is_jailed,
+            threat_lists=threat_lists,
+            lookup_lists=lookup_lists,
         )
 
     asn = lookup_asn(ip) if ip is not None and lookup_asn is not None else None
@@ -475,5 +496,10 @@ def check(
             and ip.is_global
             and is_jailed is not None
             and is_jailed(ip)
+        ),
+        listed=(
+            listed_in(ip)
+            if ip is not None and ip.is_global and listed_in is not None
+            else ()
         ),
     )

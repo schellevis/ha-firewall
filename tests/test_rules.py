@@ -918,3 +918,112 @@ def test_clamp_jail_days(value: object, expected: int) -> None:
 def test_clamp_jail_days_invalid(value: object) -> None:
     with pytest.raises(ValueError):
         clamp_jail_days(value)
+
+
+# --- threat-list row (phase 2) -------------------------------------------------
+
+
+def test_threat_list_rule_name() -> None:
+    assert Rule.THREAT_LIST == "threat_list"
+    assert Decision(False, Rule.THREAT_LIST, "NL", "ipsum").source == "ipsum"
+    assert Decision(True).source is None
+
+
+def test_listed_client_is_blocked_with_source() -> None:
+    decision = _decide(
+        path="/api/states", threat_lists=True, lookup_lists=lambda _ip: "blocklist_de"
+    )
+    assert decision == Decision(False, Rule.THREAT_LIST, "NL", "blocklist_de")
+
+
+def test_threat_list_switch_off_or_no_lookup() -> None:
+    assert _decide(threat_lists=False, lookup_lists=lambda _ip: "ipsum") == Decision(
+        True, None, "NL"
+    )
+    assert _decide(threat_lists=True, lookup_lists=None) == Decision(True, None, "NL")
+    assert _decide(threat_lists=True, lookup_lists=lambda _ip: None) == Decision(
+        True, None, "NL"
+    )
+
+
+def test_jail_and_tripwire_precede_lists() -> None:
+    assert _decide(
+        path="/.env", threat_lists=True, lookup_lists=lambda _ip: "ipsum"
+    ).rule is Rule.TRIPWIRE
+    assert _decide(
+        is_jailed=lambda _ip: True, threat_lists=True, lookup_lists=lambda _ip: "ipsum"
+    ).rule is Rule.JAILED
+
+
+def test_lists_precede_login_lock_and_country() -> None:
+    decision = _decide(
+        path="/auth/login_flow", threat_lists=True, lookup_lists=lambda _ip: "ipsum"
+    )
+    assert decision.rule is Rule.THREAT_LIST
+
+
+def test_unlocked_trusted_and_unlock_path_bypass_lists() -> None:
+    assert _decide(
+        is_unlocked=lambda _ip: True, threat_lists=True, lookup_lists=_never
+    ) == Decision(True)
+    assert _decide(
+        trusted=(ip_network("34.77.83.0/24"),), threat_lists=True, lookup_lists=_never
+    ) == Decision(True)
+    assert _decide(
+        path="/api/ha_firewall/unlock/abc", threat_lists=True, lookup_lists=_never
+    ) == Decision(True)
+
+
+@pytest.mark.parametrize("remote", ["192.168.1.5", "100.64.1.1", "203.0.113.5", "0.0.0.0"])
+def test_non_global_clients_never_reach_lists(remote: str) -> None:
+    decision = _decide(remote=remote, threat_lists=True, lookup_lists=_never)
+    assert decision.rule is not Rule.THREAT_LIST
+
+
+def test_unidentified_client_never_reaches_lists() -> None:
+    decision = _decide(
+        remote="127.0.0.1",
+        forwarded_for=[SCANNER, "127.0.0.1"],
+        threat_lists=True,
+        lookup_lists=_never,
+    )
+    assert decision == Decision(False, Rule.COUNTRY, None)
+
+
+def test_list_row_without_country_lookup() -> None:
+    assert _decide(
+        lookup_country=None, threat_lists=True, lookup_lists=lambda _ip: "abuseipdb"
+    ) == Decision(False, Rule.THREAT_LIST, None, "abuseipdb")
+
+
+def test_check_reports_listed_ids() -> None:
+    result = check(
+        remote=SCANNER,
+        trusted=(),
+        is_unlocked=lambda _ip: False,
+        login_lock=True,
+        country_filter=True,
+        lookup_country=lambda _ip: "NL",
+        allowed_countries=frozenset({"NL"}),
+        threat_lists=True,
+        lookup_lists=lambda _ip: "ipsum",
+        listed_in=lambda _ip: ("blocklist_de", "ipsum"),
+    )
+    assert result.listed == ("blocklist_de", "ipsum")
+    assert result.access == Decision(False, Rule.THREAT_LIST, "NL", "ipsum")
+
+
+def test_check_never_lists_non_global_clients() -> None:
+    result = check(
+        remote="100.64.1.2",
+        trusted=(),
+        is_unlocked=lambda _ip: False,
+        login_lock=True,
+        country_filter=True,
+        lookup_country=lambda _ip: None,
+        allowed_countries=frozenset({"NL"}),
+        threat_lists=True,
+        lookup_lists=_never,
+        listed_in=_never,
+    )
+    assert result.listed == ()
