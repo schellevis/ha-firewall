@@ -86,6 +86,7 @@ the real policy.
   `await start()`; with `proxy_protocol=True` a PROXY v1 header is optional per connection (peer connections
   without a header work); the header's source becomes the channel's `ip_address`.
 - `snitun/utils/server.py:31`: `generate_client_token(tokens: list[str], valid_delta: timedelta, hostname: str, aes_key: bytes, aes_iv: bytes, cipher=DEFAULT_CIPHER) -> bytes`.
+- Image versions (checked 2026-12-13 with `docker run --rm --network none --entrypoint python3 IMAGE`): 2026.10.4 ships snitun 0.47.0 + hass-nabucasa 2.7.0; 2026.12.0b3 ships snitun 0.47.0 + hass-nabucasa 2.9.0. The gate re-prints them (Task 2, step 0).
 - HA ban manager: `hass.http.app[KEY_BAN_MANAGER].ip_bans_lookup: dict[IPv4Address | IPv6Address, IpBan]`
   (`homeassistant.components.http.ban.KEY_BAN_MANAGER`); absent when `ip_ban_enabled` is false.
 
@@ -96,8 +97,8 @@ the real policy.
 | 1 hardening | 1 | — | `custom_components/ha_firewall/threatlists.py`, `tests/test_threatlists.py` |
 | 2 prototype harness | 1 | — | `scripts/e2e/frontdoor/**`, `scripts/e2e/e2e.py` |
 | GATE (orchestrator) | — | 2 | Docker run of `e2e.py --frontdoor-proto` on 2026.10.4 and 2026.12.0b3 |
-| 3 policy | 2 | 1, GATE | `frontdoor.py`, `hook.py`, `threatlists.py`, `runtime.py`, `const.py`, `tests/test_frontdoor.py`, `tests/test_frontdoor_contract.py`, `tests/test_threatlists.py`, `tests/test_hook.py` |
-| 4 wiring | 3 | 3 | `__init__.py`, `switch.py`, `config_flow.py`, `strings.json`, `translations/en.json`, `translations/nl.json`, `tests/test_init.py`, `tests/test_config_flow.py`, `tests/test_frontdoor.py` |
+| 3 policy | 2 | 1, GATE | `frontdoor.py`, `hook.py`, `threatlists.py`, `runtime.py`, `const.py`, `tests/test_frontdoor.py`, `tests/test_frontdoor_contract.py`, `tests/test_threatlists.py`, `tests/test_hook.py`, `tests/conftest.py` |
+| 4 wiring | 3 | 3 | `__init__.py`, `switch.py`, `config_flow.py`, `strings.json`, `translations/en.json`, `translations/nl.json`, `tests/test_init.py`, `tests/test_config_flow.py`, `tests/test_frontdoor.py`, `tests/conftest.py`, `tests/test_translations.py` |
 | 5 e2e stage | 4 | 4 | `scripts/e2e/e2e.py`, `scripts/e2e/frontdoor/**` |
 | 6 docs | 4 | 4 | `README.md`, `AGENTS.md`, `docs/DESIGN.md` (unstaged), `docs/TESTING.md` (unstaged) |
 | DOC reconciliation | 5 (deferred) | 1–6 | per `.paseo-autopilot/20261213T092534Z-frontdoor/tasks/DOC.md` |
@@ -161,7 +162,7 @@ async def test_list_file_write_error_skips_only_that_list(lists, aioclient_mock,
 Use the module's existing names for the IPsum URL and body helpers (`IPSUM_URL` / `_ipsum_body`); if the
 URL constant has another name in the test module, use that name. Run:
 `PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest -p no:cacheprovider -q tests/test_threatlists.py -k "retry_after or write_error"`
-→ expected: 3 failures (OverflowError, wrong `next_allowed`, PermissionError raised).
+→ expected: 2 failures (OverflowError; PermissionError raised). The negative case already passes (`_int_or_none` clamps to 0, `threatlists.py:263-267`); it is a regression guard — do not change it to force a failure.
 
 - [ ] **Step 2: implement.** In `threatlists.py` next to `FAILURE_BACKOFF`:
 
@@ -185,7 +186,7 @@ In `_refresh_one`, the 429 branch becomes:
 ```
 
 (`min(seconds, …)` runs on ints before `timedelta` is built, so no `OverflowError`.) Note: for the negative
-test, `seconds = 3600` → `wait = max(1 h, FAILURE_BACKOFF)` = `FAILURE_BACKOFF` (1 h).
+test, `retry_after` is already 0, so `seconds = 3600` → `wait = max(1 h, FAILURE_BACKOFF)` = `FAILURE_BACKOFF` (1 h).
 
 In `_accept`, replace the bare raw-file write with:
 
@@ -237,9 +238,13 @@ def _write(path: Path, data: bytes) -> None:
   10.231.77.20) **plus** `docker network create --internal --subnet 10.231.78.0/24 hafw-e2e-door`; HA joins it as
   10.231.78.10 (`docker network connect --ip 10.231.78.10 hafw-e2e-door hafw-e2e-ha`), the client container as
   10.231.78.20, and a new container `hafw-e2e-snitun` (same HA `IMAGE`, `--network hafw-e2e-door --ip 10.231.78.30`,
-  entrypoint overridden: `--entrypoint python3 IMAGE /proto/snitun_server.py`, env `HAFW_PROTO_FERNET`) — **no
-  `-p`/`--publish`**. `cleanup()` also removes `hafw-e2e-snitun` and `hafw-e2e-door`.
-  Copy `snitun_server.py` with `docker cp` into the created (not yet started) container at `/proto/`.
+  entrypoint overridden: `--entrypoint python3 IMAGE /proto/snitun_server.py`, env `-e HAFW_PROTO_FERNET` **without a
+  value on the command line** — pass the value through the `env=` of the `subprocess.run` call so it never appears in
+  process arguments) — **no `-p`/`--publish`**. `cleanup()` also removes `hafw-e2e-snitun` and `hafw-e2e-door`.
+  Copy the harness directory into the created (not yet started) container with
+  `docker cp scripts/e2e/frontdoor/. hafw-e2e-snitun:/proto` (copying a directory creates `/proto`; copying a single
+  file into a missing `/proto/` fails). `sh()` gains an optional `env=None` parameter passed to `subprocess.run`
+  (merged over `os.environ`).
 - `snitun_server.py` (runs in the HA image, which ships snitun and cryptography):
 
 ```python
@@ -279,14 +284,14 @@ asyncio.run(main())
     The view returns `{"ok": true}` once `connect()` finished (await the task with a 30 s timeout) or
     `{"ok": false, "error": type(err).__name__}`.
   - `GET /api/hafw_proto/stats` (same local-only check): returns
-    `{"factory_calls": n, "connected": client._client.is_connected, "connector_id": id(client._connector), "policy": type(client._connector._access_list).__name__ if client._connector else None, "latency_us": <float|null>}`.
+    `{"factory_calls": n, "connected": client._client.is_connected, "connector_id": <int, incremented by the component for every client it creates; not id()>, "policy": type(client._connector._access_list).__name__ if client._connector else None, "latency_us": <float|null>}`.
     With query `?probe=<ip>`, call the installed `client._connector._access_list.check_policy(ip_address(probe))` 1000 times
     and report the mean in µs as `latency_us` (only probe an allowed address: a denial would be recorded).
   - `POST /api/hafw_proto/recreate` (same local-only check): simulates a backend re-creation like
     `close_backend` + `load_backend`: `await old.stop()`; in mode `real` first set `remote._snitun = None` and send
     `cloud_remote_update` (`{"hafw_proto": "backend_down"}`), then build and connect a fresh client exactly as in
     `setup` (new connector object), and in mode `gate` install a fresh plain `AccessList` on the new connector. The
-    factory counter carries over (one counter for the component). Returns `{"ok": ..., "connector_id": id(new._connector)}`.
+    factory counter carries over (one counter for the component). Returns `{"ok": ..., "connector_id": <the new counter value>}`.
 - `tls_client.py` (stdlib only, runs in `python:3.14-slim`): `python tls_client.py HOST PORT SRC_IP SNI PATH` → opens TCP to
   HOST:PORT, sends `f"PROXY TCP4 {SRC_IP} 10.231.78.30 40000 {PORT}\r\n"`, wraps with
   `ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)` (`check_hostname=False`, `verify_mode=CERT_NONE`) and
@@ -301,6 +306,12 @@ asyncio.run(main())
      network/containers are created, only when `--frontdoor-proto` is given (Task 5 makes this unconditional);
      before `docker start hafw-e2e-ha`, connect HA to the internal network. Generate the Fernet key with `cryptography.fernet.Fernet.generate_key().decode()` **inside** the driver
      (the dev venv has cryptography via Home Assistant) and add it to `SECRETS`.
+  0. Print and `LOG` the snitun and hass-nabucasa versions inside `IMAGE`
+     (`docker exec hafw-e2e-ha python3 -c "import importlib.metadata as m; print(m.version('snitun'), m.version('hass-nabucasa'))"`)
+     and `expect` that `from snitun.client.access_list import AccessListAction` and
+     `inspect.signature(SniTunServerSingle).parameters` contains `proxy_protocol` inside the image. If either is
+     missing the gate fails with that reason (orchestrator decides: harness adaptation or a user decision on the
+     minimum version).
   2. Copy `tls_client.py` into the client container (`/e2e/tls_client.py`).
   3. `host("POST", "/api/hafw_proto/setup", "json", {..., "mode": "gate", "denied": us_ip})` → expect `ok`.
   4. Allowed: `tls_client.py 10.231.78.30 8443 <nl_ip> hafw-proto.local /api/hafw_proto/whoami` → expect `tls` true,
@@ -308,7 +319,8 @@ asyncio.run(main())
      (proof that X-Forwarded-For is ignored for cloud requests).
   5. Record `factory_calls` (`stats`) → `f0`; denied: `tls_client.py … <us_ip> …` → expect `tls` false and `status` null;
      `stats` again → expect `factory_calls == f0` (the denied connection never reached the protocol factory).
-  6. Latency: `stats?probe=<nl_ip>` → expect `latency_us` is a number < 50; log it.
+  6. Latency: `stats?probe=<nl_ip>` → expect `latency_us` is a number < 500 (the spec asks for a measurement; the
+     review measured 16–40 µs on the host); log the value.
   7. `recreate` → expect a different `connector_id`; repeat steps 4–5 on the new connector (allowed passes, denied
      closed, counter unchanged by the denial).
   8. Log hygiene: the HA log contains no Fernet key (`expect`), and `"Block request from"` appears in the HA log for
@@ -509,14 +521,18 @@ def entry(hass) -> MockConfigEntry:
   10. IPv4-mapped input `::ffff:45.1.2.3` is treated as `45.1.2.3` (jail lookup receives the IPv4 address).
   11. never raises: `rt.jail.contains` raising `RuntimeError` → `True`, one `ERROR` log line
       `"HA Firewall: front-door policy failed"`; a second failure within 60 s logs nothing more (patch
-      `time.monotonic`).
+      `time.monotonic`). Recording failure (a `rt.stats.listeners` callback raising) on a jailed address → still
+      `False`, log line `"HA Firewall: front-door block recording failed"`, and no pending suppression slot left for
+      that address.
   12. recording: a denial calls `record_block` with `rule="door:jailed"`, `method="-"`, `path="-"`,
       `source=None` (and `source="abuseipdb"` for a list denial), `ip_str="45.1.2.3"`, `country="US"`
       (geoip lookup on denial only); assert `hass.bus` event `ha_firewall_blocked` with those keys and that
       `rt.stats.count` increased.
   13. foreign list chaining: `policy.wrapped = AccessList(AccessListAction.BLOCK, {ip_network("46.4.0.1/32")})`
       → `False` for `46.4.0.1` without recording or suppression; for an address it allows → our decision applies;
-      a foreign subclass whose `check_policy` raises → `True` (never raises), logged as in 11.
+      a foreign subclass whose `check_policy` raises → treated as "allows": a jailed address is still `False`, an
+      unlisted one `True`, log line `"HA Firewall: front-door wrapped policy failed"`, never raises.
+  14. identity: two `FrontDoorPolicy(hass)` instances are not equal and both are hashable.
 
   Implementation (`frontdoor.py`, complete):
 
@@ -590,33 +606,36 @@ def _ban_hit(hass: HomeAssistant, ip: IPAddress) -> bool:
 
 
 class _OwnDenials(logging.Filter):
-    """Drop snitun's warning only for denials our policy made (one record per denial)."""
+    """Drop snitun's warning only for denials our policy made: one slot per address (spec §4)."""
 
     def __init__(self) -> None:
         super().__init__()
-        self.pending: dict[str, int] = {}
+        self.pending: dict[str, None] = {}  # insertion-ordered set, bounded
 
     def note(self, ip: str) -> None:
-        if len(self.pending) >= _MAX_SUPPRESSED and ip not in self.pending:
+        if ip not in self.pending and len(self.pending) >= _MAX_SUPPRESSED:
             self.pending.pop(next(iter(self.pending)))
-        self.pending[ip] = self.pending.get(ip, 0) + 1
+        self.pending[ip] = None
+
+    def forget(self, ip: str) -> None:
+        self.pending.pop(ip, None)
 
     def filter(self, record: logging.LogRecord) -> bool:
         if record.msg != _SNITUN_BLOCK_MSG or not record.args:
             return True
         key = str(record.args[0] if isinstance(record.args, tuple) else record.args)
-        left = self.pending.get(key)
-        if not left:
+        if key not in self.pending:
             return True
-        if left == 1:
-            del self.pending[key]
-        else:
-            self.pending[key] = left - 1
+        del self.pending[key]
         return False
 
 
 class FrontDoorPolicy(AccessList):
     """snitun access policy backed by the firewall state; wraps a foreign list."""
+
+    # Identity semantics (the dataclass base would compare field values and be unhashable).
+    __eq__ = object.__eq__
+    __hash__ = object.__hash__
 
     def __init__(self, hass: HomeAssistant, denials: _OwnDenials | None = None) -> None:
         super().__init__()
@@ -625,23 +644,34 @@ class FrontDoorPolicy(AccessList):
         self.denials = denials or _OwnDenials()
         self._last_error = -_ERROR_INTERVAL
 
+    def _log_failure(self, what: str) -> None:
+        now = time.monotonic()
+        if now - self._last_error >= _ERROR_INTERVAL:
+            self._last_error = now
+            _LOGGER.exception("HA Firewall: front-door %s failed", what)
+
     def check_policy(self, ip_address: Any) -> bool:
         """True = let snitun continue to Home Assistant's TLS upgrade. Never raises."""
+        wrapped = self.wrapped
+        if wrapped is not None:
+            try:
+                if not wrapped.check_policy(ip_address):
+                    return False  # the foreign list's own denial: not recorded, not suppressed
+            except Exception:  # noqa: BLE001 - a broken foreign list counts as "allows"
+                self._log_failure("wrapped policy")
         try:
-            wrapped = self.wrapped
-            if wrapped is not None and not wrapped.check_policy(ip_address):
-                return False
             rule, source = self._decide(ip_address)
-            if rule is None:
-                return True
-            self._record(ip_address, rule, source)
-            return False
-        except Exception:  # noqa: BLE001 - fail open: HTTP layers still apply
-            now = time.monotonic()
-            if now - self._last_error >= _ERROR_INTERVAL:
-                self._last_error = now
-                _LOGGER.exception("HA Firewall: front-door policy failed")
+        except Exception:  # noqa: BLE001 - fail open: the HTTP layers still apply
+            self._log_failure("policy")
             return True
+        if rule is None:
+            return True
+        try:
+            self._record(ip_address, rule, source)
+        except Exception:  # noqa: BLE001 - a decided denial stays a denial
+            self.denials.forget(str(ip_address))
+            self._log_failure("block recording")
+        return False
 
     def _decide(self, raw: Any) -> tuple[str | None, str | None]:
         hass = self._hass
@@ -710,12 +740,18 @@ class FrontDoor:
         self._filter_installed = False
 
     def _connector(self) -> tuple[bool, Any]:
-        """(shape_ok, connector or None). shape_ok False = unexpected attribute types."""
+        """(shape_ok, connector or None). shape_ok False = unexpected attribute layout."""
         cloud = self._hass.data.get("cloud")
-        remote = getattr(cloud, "remote", None)
-        snitun = getattr(remote, "_snitun", None)
+        if cloud is None:
+            return True, None  # cloud integration not loaded
+        if not hasattr(cloud, "remote"):
+            return False, None
+        remote = cloud.remote
+        if not hasattr(remote, "_snitun"):
+            return False, None  # the private attribute most likely to change
+        snitun = remote._snitun  # noqa: SLF001
         if snitun is None:
-            return True, None
+            return True, None  # backend not loaded
         if not hasattr(snitun, "_connector"):
             return False, None
         connector = snitun._connector  # noqa: SLF001 - documented private hook (DESIGN.md)
@@ -731,6 +767,7 @@ class FrontDoor:
         if policy is None:
             self.unavailable = False
             return
+        connector: Any = None
         try:
             found = active(self._hass)
             if found is None or not found[0].front_door:
@@ -749,13 +786,17 @@ class FrontDoor:
             if current is not None and not isinstance(current, AccessList):
                 self.unavailable = True
                 return
+            ref = weakref.ref(connector)  # every fallible step before the assignment
+            self._install_filter()
             policy.wrapped = current
             connector._access_list = policy  # noqa: SLF001
-            self._owned = weakref.ref(connector)
-            self._install_filter()
+            self._owned = ref
         except Exception:  # noqa: BLE001 - never break setup or the signal
             self.unavailable = True
             _LOGGER.exception("HA Firewall: attaching the front door failed")
+            if connector is not None and getattr(connector, "_access_list", None) is policy:
+                connector._access_list = policy.wrapped  # noqa: SLF001
+            policy.wrapped = None
 
     def detach(self) -> None:
         """Restore the wrapped (foreign) list on the owned connector. Idempotent."""
@@ -806,16 +847,19 @@ def async_reconcile(hass: HomeAssistant) -> None:
   public alias is preferred, add `is_trusted = _is_trusted` in `rules.py` **only** if `rules.py` is otherwise
   untouched — prefer importing the private name (it is module-internal API of the same package).
 
-- [ ] **Step 5: controller tests** in `tests/test_frontdoor.py` with a fake cloud
-  (`hass.data["cloud"] = SimpleNamespace(remote=SimpleNamespace(_snitun=SimpleNamespace(_connector=SimpleNamespace(_access_list=None))))`):
+- [ ] **Step 5: controller tests** in `tests/test_frontdoor.py` with a fake cloud whose connector is a **real**
+  `TransportConnector(MagicMock(), MagicMock())` (weak-referenceable; `types.SimpleNamespace` is not and must not be
+  used for the connector): `hass.data["cloud"] = SimpleNamespace(remote=SimpleNamespace(_snitun=SimpleNamespace(_connector=connector)))`.
+  A helper `_fake_cloud(hass, connector)` builds it; Task 4 reuses the same helper (move it to `tests/conftest.py`):
   1. switch on → `reconcile()` installs the policy, `policy.wrapped is None`; reconcile twice → still one install,
      filter added once (`logging.getLogger(SNITUN_LOGGER).filters.count(policy.denials) == 1`).
   2. switch off → nothing installed.
   3. foreign `AccessList(AccessListAction.BLOCK)` present → wrapped; `detach()` restores exactly that object and removes the filter.
-  4. connector replaced (new `SimpleNamespace` with `_access_list=None`) → reconcile installs on the new one; the
+  4. connector replaced (a new `TransportConnector(MagicMock(), MagicMock())`) → reconcile installs on the new one; the
      old connector keeps whatever it had (no crash); `detach()` touches only the owned (new) connector.
   5. `_snitun = None` / no `"cloud"` key → nothing, `unavailable` False.
-  6. `_snitun` without `_connector` attribute, connector without `_access_list`, or `_access_list = "x"` →
+  6. `hass.data["cloud"]` without `remote`, `remote` without `_snitun`, `_snitun` without `_connector`, a
+     connector object without `_access_list` (a plain `object()` subclass instance), or `_access_list = "x"` →
      `unavailable` True; `async_reconcile` creates the Repairs issue `front_door_unavailable` only while the switch is
      on, and deletes it when the shape is fine again.
   7. `SNITUN_AVAILABLE = False` (patch `frontdoor.SNITUN_AVAILABLE` and construct `FrontDoor`) → `policy is None`,
@@ -824,30 +868,45 @@ def async_reconcile(hass: HomeAssistant) -> None:
      `logging.getLogger(SNITUN_LOGGER).warning("Block request from %s per policy", ip_address("45.1.2.3"))` emits
      nothing (caplog), a second identical warning **is** emitted (one-shot), and a warning for another address
      is emitted.
+  9. attach failure after a partial step (patch `FrontDoor._install_filter` to raise) → the connector's
+     `_access_list` is unchanged (still the previous value), `unavailable` True, no exception.
 
-- [ ] **Step 6: behavioural contract test** `tests/test_frontdoor_contract.py` (runs on both venvs):
+- [ ] **Step 6: behavioural contract test** `tests/test_frontdoor_contract.py` (runs on both venvs). Do **not**
+  import `homeassistant.components.cloud.*`: its package `__init__` pulls in `alexa` → `camera` → `turbojpeg`/`numpy`,
+  which are not installed in either test venv (collection error). Pin the signal by reading the source text instead.
 
 ```python
 """Contract with the installed snitun/hass-nabucasa/HA cloud (private attributes, signal name)."""
 
 from __future__ import annotations
 
+import importlib.util
 import inspect
 from ipaddress import ip_address
-from unittest.mock import MagicMock
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
 
+from hass_nabucasa import remote as nabucasa_remote
 from snitun.client.access_list import AccessList
 from snitun.client.connector import TransportConnector
 from snitun.utils.aiohttp_client import SniTunClientAioHttp
-
-from homeassistant.components.cloud.const import DISPATCHER_REMOTE_UPDATE
 
 from custom_components.ha_firewall.const import SIGNAL_CLOUD_REMOTE_UPDATE
 from custom_components.ha_firewall.frontdoor import SNITUN_AVAILABLE, FrontDoorPolicy
 
 
+def _cloud_source(name: str) -> str:
+    spec = importlib.util.find_spec("homeassistant.components.cloud")  # imports only homeassistant.components
+    assert spec is not None and spec.submodule_search_locations
+    return (Path(next(iter(spec.submodule_search_locations))) / name).read_text()
+
+
 def test_signal_name_is_pinned() -> None:
-    assert str(DISPATCHER_REMOTE_UPDATE) == SIGNAL_CLOUD_REMOTE_UPDATE
+    const = _cloud_source("const.py")
+    assert f'DISPATCHER_REMOTE_UPDATE: SignalType[Any] = SignalType("{SIGNAL_CLOUD_REMOTE_UPDATE}")' in const
+    client = _cloud_source("client.py")
+    assert 'identifier.startswith("remote_")' in client
+    assert "async_dispatcher_send(self._hass, DISPATCHER_REMOTE_UPDATE, data)" in client
 
 
 def test_attribute_path_exists() -> None:
@@ -857,8 +916,6 @@ def test_attribute_path_exists() -> None:
     connector = TransportConnector(MagicMock(), MagicMock())
     assert connector._access_list is None  # noqa: SLF001
     assert issubclass(FrontDoorPolicy, AccessList)
-    from hass_nabucasa import remote  # noqa: PLC0415
-    assert "self._snitun" in inspect.getsource(remote.RemoteUI)
 
 
 async def test_denying_policy_never_calls_the_protocol_factory(hass) -> None:
@@ -870,18 +927,35 @@ async def test_denying_policy_never_calls_the_protocol_factory(hass) -> None:
     await connector.handler(multiplexer, channel)
     factory.assert_not_called()
     multiplexer.delete_channel.assert_called_once_with(channel)
-
-
-async def test_front_door_policy_in_a_real_connector(hass, runtime_with_jail) -> None:
-    """Our policy denies a jailed address: factory not called, channel deleted, no snitun warning."""
 ```
 
-  The last test builds the `runtime` + entry fixtures (move them to `tests/conftest.py` if both test modules need
-  them — `tests/conftest.py` is then also owned by this task), jails `45.1.2.3`, turns `front_door` and `tripwire`
-  on, installs a `FrontDoorPolicy(hass)` through a `FrontDoor` on a real `TransportConnector` (fake cloud object
-  holding a real `SniTunClientAioHttp`-shaped namespace whose `_connector` is the real connector), awaits
-  `connector.handler(multiplexer, channel)`, and asserts `factory.assert_not_called()`,
-  `delete_channel` called, and caplog has no `"Block request from"` record.
+  If the exact source strings differ on one venv (check both: `.venv` HA 2026.11.3, `.venv-2026.12b` HA 2026.12.0b3),
+  assert the smallest stable fragments that still pin (a) the literal `"cloud_remote_update"` bound to
+  `DISPATCHER_REMOTE_UPDATE` and (b) that `remote_*` dispatcher messages are forwarded with it; report what you chose.
+
+  Add two more tests to the same file:
+
+  - `test_front_door_policy_in_a_real_connector(hass, ...)`: using the `runtime`/`entry` fixtures (move them and
+    `_fake_cloud` to `tests/conftest.py`), jail `45.1.2.3` (`rt.jail.hit(...)` twice or a direct entry as
+    `tests/test_jail.py` does), turn `rt.front_door` and `rt.tripwire` on, attach through `FrontDoor(hass).reconcile()`
+    on a real `TransportConnector(factory, MagicMock())` held by `_fake_cloud`, `await connector.handler(multiplexer, channel)`,
+    and assert `factory.assert_not_called()`, `delete_channel` called once, and `"Block request from"` not in
+    `caplog.text`.
+  - `test_remote_ui_load_backend_leaves_an_unset_access_list(hass)`: runs the real
+    `nabucasa_remote.RemoteUI.load_backend()` (spec §4: "the RemoteUI attach path … covered by tests with stubbed
+    registration/certificate parts"). Build `cloud = MagicMock()` with `cloud.instance.register = AsyncMock(return_value={"domain": "x.ui.nabu.casa", "email": "a@b.c", "server": "s.example"})`,
+    `cloud.client.aiohttp_runner = MagicMock(server=MagicMock())`, `cloud.client.remote_autostart = False`; create
+    `ui = nabucasa_remote.RemoteUI(cloud)` and patch on the instance/class: `_fetch_ping_results` (AsyncMock → None),
+    `_generate_acme_handler` (returns a MagicMock acme with `load_certificate=AsyncMock()`, `certificate_available=True`,
+    `common_name="x.ui.nabu.casa"`, `alternative_names=[]`, a far-future `expire_date`), `_should_renew_certificates`
+    (→ False, if present), `_create_context` (AsyncMock → MagicMock), plus any other private helper `load_backend`
+    awaits before line ~421 that would touch network or disk (list each one you patch in the report; never patch
+    `SniTunClientAioHttp` or `start`). Record the state inside the `cloud.client.dispatcher_message` side effect:
+    on `"remote_backend_up"` assert `isinstance(ui._snitun._connector, TransportConnector)` and
+    `ui._snitun._connector._access_list is None`. After `await ui.load_backend()` (returns True) assert the side effect
+    ran; then `await ui.close_backend()` and assert `ui._snitun is None`. If `RemoteUI.__init__` needs more of the
+    cloud mock, extend the mock, not the code under test. This test must pass on both venvs (hass-nabucasa 2.8.1 and
+    2.9.0).
 
 - [ ] **Step 7:** run `tests/test_frontdoor.py tests/test_frontdoor_contract.py tests/test_hook.py tests/test_threatlists.py`,
   then the full suite, then the contract test on `.venv-2026.12b` (commands under Global Constraints). All pass.
@@ -895,7 +969,9 @@ async def test_front_door_policy_in_a_real_connector(hass, runtime_with_jail) ->
 `translations/nl.json`; tests in `tests/test_init.py`, `tests/test_config_flow.py`, `tests/test_frontdoor.py`
 (integration-level additions), `tests/test_translations.py` only if it enumerates keys.
 
-**Interfaces consumed:** everything Task 3 produced. **Produced:** entity `switch.ha_firewall_front_door`
+**Interfaces consumed:** everything Task 3 produced. **Produced:** entity `switch.ha_firewall_front_door` (name
+  "Front door" / "Voordeur": with `_attr_has_entity_name = True` the entity id derives from the translated name, see
+  `switch.ha_firewall_log_blocked_requests`)
 (unique id `<entry_id>_front_door`, translation key `front_door`, icon `mdi:door-closed-lock`), option
 `front_door_country` in the **settings** step, Repairs translation `front_door_unavailable`.
 
@@ -917,8 +993,9 @@ async def test_front_door_policy_in_a_real_connector(hass, runtime_with_jail) ->
   7. Exactly one dispatcher listener for `cloud_remote_update` per process: set up, reload twice, then count
      `len(hass.data[DATA_DISPATCHER].get("cloud_remote_update", {}))` (or the HA 2026.11 structure used by
      `async_dispatcher_connect`; assert it is 1).
-  `tests/test_config_flow.py`: the settings step shows `front_door_country` (default False), saves a bool, and
-  existing settings tests keep passing; `tests/test_frontdoor.py`: `settings.front_door_country` changes apply in
+  `tests/test_config_flow.py`: the settings step shows `front_door_country` (default False) and saves a bool; the
+  two whole-dict option assertions at `tests/test_config_flow.py:156` and `:256` gain `CONF_FRONT_DOOR_COUNTRY: False`
+  (the user step shares the schema); every other existing test keeps passing; `tests/test_frontdoor.py`: `settings.front_door_country` changes apply in
   place via the options listener (country denial at the door appears without reload).
 - [ ] **Step 2: implement.**
   - `__init__.py`: in `_create_state` create `door=FrontDoor(hass)` in the `FirewallRuntime(...)` call; register
@@ -941,17 +1018,17 @@ async def test_front_door_policy_in_a_real_connector(hass, runtime_with_jail) ->
   - `config_flow.py`: `_settings_schema` gains
     `probatio.Required(CONF_FRONT_DOOR_COUNTRY, default=bool(defaults.get(CONF_FRONT_DOOR_COUNTRY, DEFAULT_FRONT_DOOR_COUNTRY))): BooleanSelector()`
     (import `BooleanSelector` from `homeassistant.helpers.selector`); `_validate_settings` copies it as
-    `user_input.get(CONF_FRONT_DOOR_COUNTRY) is True`. The **user** (initial config) step must keep working — if it
-    shares `_settings_schema`, the new key with its default is harmless; keep the e2e payload (no
-    `front_door_country`) valid.
+    `user_input.get(CONF_FRONT_DOOR_COUNTRY) is True`. The **user** (initial config) step shares the schema; the e2e
+    payload (no `front_door_country`) stays valid because the field has a default.
   - Strings (`strings.json`, identical copy to `translations/en.json`):
-    - `entity.switch.front_door.name`: `"Front door (Nabu Casa)"`
+    - `entity.switch.front_door.name`: `"Front door"`
     - `options.step.settings.data.front_door_country`: `"Apply the country filter at the Nabu Casa front door"`
     - `options.step.settings.data_description.front_door_country`: `"Blocks Remote UI connections from countries that are not allowed before Home Assistant's TLS handshake. Warning: from abroad the unlock page is then unreachable over Nabu Casa; use a direct connection or another network."`
     - `issues.front_door_unavailable.title`: `"Front door could not attach"`
     - `issues.front_door_unavailable.description`: `"The Nabu Casa Remote UI connection has an unexpected internal structure (probably after a Home Assistant Cloud update), so the front door is not active. The firewall still protects every HTTP request. Turn the front door switch off to dismiss this, and check for an HA Firewall update."`
-    - Add the same `data`/`data_description` keys to the config-flow `user` step only if that step uses the same schema.
-    `translations/nl.json` (same keys): `"Voordeur (Nabu Casa)"`;
+    - The config-flow `user` step shares `_settings_schema`/`_validate_settings` (`config_flow.py:119-120, 364-378`):
+      add the same `data`/`data_description` keys under `config.step.user` too (en and nl).
+    `translations/nl.json` (same keys): `"Voordeur"`;
     `"Landenfilter ook toepassen bij de Nabu Casa-voordeur"`;
     `"Blokkeert Remote UI-verbindingen uit niet-toegestane landen vóór de TLS-handshake van Home Assistant. Let op: vanuit het buitenland is de ontgrendelpagina dan niet bereikbaar via Nabu Casa; gebruik een directe verbinding of een ander netwerk."`;
     `"Voordeur kon niet koppelen"`;
@@ -980,7 +1057,7 @@ Docker; `py_compile` only.
      tripwire hits via `client(..., xff=jail_ip)`, then through snitun → `tls` false; `stats.factory_calls` unchanged
      by that attempt; the blocked-today sensor's `last_rule` becomes `door:jailed` (wait 11 s like the list stage);
      the HA log has **no** `"Block request from"` line for `jail_ip` (our denial is suppressed).
-  5. Latency: `stats?probe=<nl_ip>` → `latency_us` < 50, logged.
+  5. Latency: `stats?probe=<nl_ip>` → `latency_us` < 500, logged.
   6. `recreate` → new `connector_id`; `stats` → `policy == "FrontDoorPolicy"` again (reinstalled by the
      `cloud_remote_update` listener); jailed address still closed, NL still 200.
   7. Turn the front door off → jailed address through snitun gets TLS and an HTTP answer (403 from the HTTP jail
@@ -1044,5 +1121,5 @@ carry earlier uncommitted user changes; never revert or reformat those).
   `/workspace/ha-firewall`, serial execution (one pytest run at a time; the verifier is the only agent running).
 - Commands: full suite on `.venv` twice (determinism), full suite on `.venv-2026.12b` once, contract test on both,
   `cmp strings.json translations/en.json`, `git diff ccbf27d..HEAD --stat`, credential scan
-  (`git log -p ccbf27d..HEAD | grep -c "<key>"` run by the orchestrator only, reporting the count).
+  (`git log -p ccbf27d..HEAD | grep -c -F -f ~/.config/hafw/abuseipdb.key`, run by the orchestrator only, reporting the count; the key is never on a command line).
 - e2e (orchestrator, Docker, serial): full run on 2026.10.4 and 2026.12.0b3; logs in the run's `reports/e2e/`.
