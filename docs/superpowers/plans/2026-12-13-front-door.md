@@ -730,11 +730,18 @@ class FrontDoorPolicy(AccessList):
 
 
 class FrontDoor:
-    """Process-wide attach/detach of the policy on Remote UI's snitun connector."""
+    """Process-wide attach/detach of the policy on Remote UI's snitun connector.
+
+    One `FrontDoorPolicy` per attachment, each wrapping the list that connector had,
+    so a connector replacement never moves one connector's foreign list onto another.
+    """
 
     def __init__(self, hass: HomeAssistant) -> None:
         self._hass = hass
-        self.policy: FrontDoorPolicy | None = FrontDoorPolicy(hass) if SNITUN_AVAILABLE else None
+        self.denials = _OwnDenials()  # shared by every policy this controller creates
+        self.policy: FrontDoorPolicy | None = (
+            FrontDoorPolicy(hass, self.denials) if SNITUN_AVAILABLE else None
+        )  # the policy on the owned connector (or the not-yet-installed initial one)
         self._owned: weakref.ref[Any] | None = None
         self.unavailable = False
         self._filter_installed = False
@@ -762,12 +769,12 @@ class FrontDoor:
         return True, connector
 
     def reconcile(self) -> None:
-        """Install the policy on the current connector when the switch is on. Never raises."""
-        policy = self.policy
-        if policy is None:
+        """Install a policy on the current connector when the switch is on. Never raises."""
+        if self.policy is None:  # snitun not importable
             self.unavailable = False
             return
         connector: Any = None
+        staged: FrontDoorPolicy | None = None
         try:
             found = active(self._hass)
             if found is None or not found[0].front_door:
@@ -780,23 +787,36 @@ class FrontDoor:
             if connector is None:
                 return
             current = connector._access_list  # noqa: SLF001
-            if current is policy:
+            owned = self._owned() if self._owned is not None else None
+            if current is self.policy:
                 self._owned = weakref.ref(connector)
                 return
+            if isinstance(current, FrontDoorPolicy):
+                current = current.wrapped  # a stale policy of ours: never wrap it twice
             if current is not None and not isinstance(current, AccessList):
                 self.unavailable = True
                 return
-            ref = weakref.ref(connector)  # every fallible step before the assignment
+            ref = weakref.ref(connector)  # every fallible step before the first mutation
             self._install_filter()
-            policy.wrapped = current
-            connector._access_list = policy  # noqa: SLF001
+            staged = FrontDoorPolicy(self._hass, self.denials)
+            staged.wrapped = current
+            connector._access_list = staged  # noqa: SLF001
+            # Commit: release the previous connector only if it still holds our policy.
+            previous = self.policy
+            if (
+                owned is not None
+                and owned is not connector
+                and getattr(owned, "_access_list", None) is previous
+            ):
+                owned._access_list = previous.wrapped  # noqa: SLF001
+            self.policy = staged
             self._owned = ref
         except Exception:  # noqa: BLE001 - never break setup or the signal
             self.unavailable = True
             _LOGGER.exception("HA Firewall: attaching the front door failed")
-            if connector is not None and getattr(connector, "_access_list", None) is policy:
-                connector._access_list = policy.wrapped  # noqa: SLF001
-            policy.wrapped = None
+            # Roll back only what this attempt changed.
+            if staged is not None and getattr(connector, "_access_list", None) is staged:
+                connector._access_list = staged.wrapped  # noqa: SLF001
 
     def detach(self) -> None:
         """Restore the wrapped (foreign) list on the owned connector. Idempotent."""
@@ -805,20 +825,18 @@ class FrontDoor:
         self._owned = None
         if policy is not None and owned is not None and getattr(owned, "_access_list", None) is policy:
             owned._access_list = policy.wrapped  # noqa: SLF001
-        if policy is not None:
-            policy.wrapped = None
         self._remove_filter()
         self.unavailable = False
 
     def _install_filter(self) -> None:
-        if not self._filter_installed and self.policy is not None:
-            logging.getLogger(SNITUN_LOGGER).addFilter(self.policy.denials)
+        if not self._filter_installed:
+            logging.getLogger(SNITUN_LOGGER).addFilter(self.denials)
             self._filter_installed = True
 
     def _remove_filter(self) -> None:
-        if self._filter_installed and self.policy is not None:
-            logging.getLogger(SNITUN_LOGGER).removeFilter(self.policy.denials)
-            self.policy.denials.pending.clear()
+        if self._filter_installed:
+            logging.getLogger(SNITUN_LOGGER).removeFilter(self.denials)
+            self.denials.pending.clear()
             self._filter_installed = False
 
 
@@ -851,12 +869,22 @@ def async_reconcile(hass: HomeAssistant) -> None:
   `TransportConnector(MagicMock(), MagicMock())` (weak-referenceable; `types.SimpleNamespace` is not and must not be
   used for the connector): `hass.data["cloud"] = SimpleNamespace(remote=SimpleNamespace(_snitun=SimpleNamespace(_connector=connector)))`.
   A helper `_fake_cloud(hass, connector)` builds it; Task 4 reuses the same helper (move it to `tests/conftest.py`):
-  1. switch on → `reconcile()` installs the policy, `policy.wrapped is None`; reconcile twice → still one install,
-     filter added once (`logging.getLogger(SNITUN_LOGGER).filters.count(policy.denials) == 1`).
+  1. switch on → `reconcile()` installs `rt.door.policy` (`connector._access_list is rt.door.policy`,
+     `rt.door.policy.wrapped is None`); reconcile twice → same policy object, filter added once
+     (`logging.getLogger(SNITUN_LOGGER).filters.count(rt.door.denials) == 1`).
   2. switch off → nothing installed.
   3. foreign `AccessList(AccessListAction.BLOCK)` present → wrapped; `detach()` restores exactly that object and removes the filter.
-  4. connector replaced (a new `TransportConnector(MagicMock(), MagicMock())`) → reconcile installs on the new one; the
-     old connector keeps whatever it had (no crash); `detach()` touches only the owned (new) connector.
+  4. connector replacement keeps every connector's own list (plan-review re-review PA2-B1): connector A holds a
+     foreign `fa = AccessList(AccessListAction.BLOCK, {ip_network("46.4.0.1/32")})`; reconcile → A holds a
+     `FrontDoorPolicy` `pa` with `pa.wrapped is fa`. Replace with connector B holding foreign `fb` (another BLOCK list)
+     and reconcile → B holds a **new** policy `pb` (`pb is not pa`, `pb.wrapped is fb`, `rt.door.policy is pb`) and A
+     is restored to exactly `fa` (`A._access_list is fa`). Failed replacement: from the state "A holds `pa`", switch to
+     connector C and patch `frontdoor.FrontDoorPolicy` construction to raise → C's `_access_list` unchanged, A still
+     holds `pa` with `pa.wrapped is fa`, `unavailable` True; `fa.check_policy(ip_address("46.4.0.1"))` decisions on A
+     unchanged. A third party replaces B's list after attach (`B._access_list = other`) → `detach()` leaves `other`
+     in place. Final `detach()` after a successful replacement restores B to exactly `fb`. A stale `FrontDoorPolicy` of
+     ours found on a connector is unwrapped, never wrapped twice (the new policy's `wrapped` is the stale one's
+     `wrapped`).
   5. `_snitun = None` / no `"cloud"` key → nothing, `unavailable` False.
   6. `hass.data["cloud"]` without `remote`, `remote` without `_snitun`, `_snitun` without `_connector`, a
      connector object without `_access_list` (a plain `object()` subclass instance), or `_access_list = "x"` →
