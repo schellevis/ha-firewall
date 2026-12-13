@@ -35,6 +35,7 @@ from custom_components.ha_firewall.runtime import (
     FirewallRuntime,
     FirewallSettings,
 )
+from custom_components.ha_firewall.threatlists import Parsed, ThreatIndex  # noqa: F401
 from custom_components.ha_firewall.unlock import UNLOCK_MANAGER_KEY
 
 FOREIGN = "203.0.113.5"
@@ -229,13 +230,14 @@ async def test_foreign_blocked_by_firewall(env, hass: HomeAssistant) -> None:
     assert await resp.json() == COUNTRY_MSG
     await hass.async_block_till_done()
     assert len(events) == 1
-    assert set(events[0].data) == {"ip", "country", "path", "method", "rule"}
+    assert set(events[0].data) == {"ip", "country", "path", "method", "rule", "source"}
     assert events[0].data == {
         "ip": FOREIGN,
         "country": "US",
         "path": "/api/hafw_test",
         "method": "GET",
         "rule": "country",
+        "source": None,
     }
     assert FOREIGN not in await resp.text()
 
@@ -710,3 +712,64 @@ async def test_jail_announcement_respects_the_budget(hass: HomeAssistant, jail_e
     await hass.async_block_till_done()
     assert rt.jail.contains(ip_address(SCANNER)) is True
     assert events == []
+
+
+# --- threat lists --------------------------------------------------------------
+
+LISTED = "45.155.205.233"
+
+
+class FakeLists:
+    """Duck-typed ThreatLists for the middleware."""
+
+    def __init__(self, listed: dict[str, str]) -> None:
+        self.listed = listed
+
+    def lookup_id(self, ip):
+        return self.listed.get(str(ip))
+
+    def listed_ids(self, ip):
+        found = self.listed.get(str(ip))
+        return (found,) if found else ()
+
+
+@pytest.fixture
+async def list_env(hass: HomeAssistant, hass_client_no_auth):
+    await _setup_http(hass)
+    rt = _runtime(geoip=FakeGeoIP({LISTED: "NL"}), threat=FakeLists({LISTED: "ipsum"}))
+    hass.data[DOMAIN] = rt
+    _enable(hass)
+    assert install_hook(hass) is True
+    return rt, await hass_client_no_auth()
+
+
+async def test_listed_client_gets_generic_403_with_source_event(hass, list_env) -> None:
+    rt, client = list_env
+    events = async_capture_events(hass, EVENT_BLOCKED)
+    resp = await client.get("/api/hafw_test", headers=_xff(LISTED))
+    assert resp.status == 403
+    assert await resp.json() == {"message": "Access denied."}
+    await hass.async_block_till_done()
+    assert events[0].data["rule"] == "threat_list"
+    assert events[0].data["source"] == "ipsum"
+    assert rt.stats.last_rule == "threat_list"
+
+
+async def test_threat_list_switch_off_allows(hass, list_env) -> None:
+    rt, client = list_env
+    rt.threat_lists = False
+    assert (await client.get("/api/hafw_test", headers=_xff(LISTED))).status == 200
+
+
+async def test_no_manager_means_no_list_row(hass, list_env) -> None:
+    rt, client = list_env
+    rt.threat = None
+    assert (await client.get("/api/hafw_test", headers=_xff(LISTED))).status == 200
+
+
+async def test_other_blocks_carry_source_none(hass, list_env) -> None:
+    _rt, client = list_env
+    events = async_capture_events(hass, EVENT_BLOCKED)
+    await client.get("/api/hafw_test", headers=_xff(FOREIGN))
+    await hass.async_block_till_done()
+    assert events[0].data["source"] is None

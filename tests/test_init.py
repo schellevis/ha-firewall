@@ -44,6 +44,7 @@ from pytest_homeassistant.common import (
     MockUser,
     async_capture_events,
     async_fire_time_changed,
+    async_mock_service,
     mock_restore_cache,
     mock_restore_cache_with_extra_data,
 )
@@ -52,10 +53,13 @@ import pytest
 from custom_components import ha_firewall as module
 from custom_components.ha_firewall import build_safe_settings, build_settings
 from custom_components.ha_firewall.const import (
+    CONF_ABUSEIPDB_KEY,
     CONF_ALLOWED_ASNS,
     CONF_ALLOWED_COUNTRIES,
+    CONF_IPSUM_MIN_SCORE,
     CONF_JAIL_DAYS,
     CONF_LOG_BLOCKED,
+    CONF_THREAT_LISTS,
     CONF_TOTP_SECRET,
     CONF_TRUSTED_NETWORKS,
     CONF_UNLOCK_ID,
@@ -63,15 +67,22 @@ from custom_components.ha_firewall.const import (
     DOMAIN,
     EVENT_BLOCKED,
     GEOIP_URL,
+    ISSUE_ABUSEIPDB_KEY,
     ISSUE_ASN,
     ISSUE_GEOIP,
     ISSUE_HOOK,
     ISSUE_HOSTING_ASN,
+    ISSUE_THREAT_LIST_STALE,
+    ISSUE_THREAT_LIST_UNAVAILABLE,
     ISSUE_THRESHOLD,
 )
 from custom_components.ha_firewall.geoip import ASN, COUNTRY, GeoIPDatabase
 from custom_components.ha_firewall.jail import STORE_KEY
 from custom_components.ha_firewall.runtime import active
+from custom_components.ha_firewall.threatlists import (
+    STORE_KEY as LISTS_STORE_KEY,
+    ThreatLists,
+)
 from custom_components.ha_firewall.unlock import (
     RECORD_FILE,
     UNLOCK_MANAGER_KEY,
@@ -95,6 +106,7 @@ COUNTRY_FILTER = "switch.ha_firewall_country_filter"
 METHOD_FILTER = "switch.ha_firewall_method_filter"
 LOG_BLOCKED = "switch.ha_firewall_log_blocked_requests"
 TRIPWIRE = "switch.ha_firewall_tripwire"
+THREAT_LISTS = "switch.ha_firewall_threat_lists"
 BLOCKED = "sensor.ha_firewall_blocked_today"
 # Literal, not the production constant: aiohttp's own 405 uses a different value.
 ALLOW_LITERAL = "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS"
@@ -136,10 +148,13 @@ class _TestView(HomeAssistantView):
 
 @pytest.fixture(autouse=True)
 def _no_network():
-    """The GeoIP download never touches the network."""
+    """The GeoIP and threat-list downloads never touch the network."""
     with patch(
         "custom_components.ha_firewall.geoip.GeoIPDatabase.async_update",
         AsyncMock(return_value=False),
+    ), patch(
+        "custom_components.ha_firewall.threatlists.ThreatLists.async_refresh",
+        AsyncMock(return_value=None),
     ):
         yield
 
@@ -301,7 +316,7 @@ async def test_switches_admin_only(
     assert rt.country_filter is True
 
     registry = er.async_get(hass)
-    for entity_id in (LOGIN_LOCK, COUNTRY_FILTER, METHOD_FILTER, LOG_BLOCKED, TRIPWIRE):
+    for entity_id in (LOGIN_LOCK, COUNTRY_FILTER, METHOD_FILTER, LOG_BLOCKED, TRIPWIRE, THREAT_LISTS):
         assert registry.async_get(entity_id).entity_category is EntityCategory.CONFIG
 
 
@@ -1537,7 +1552,16 @@ async def test_failed_reload_keeps_listener(hass: HomeAssistant) -> None:
     assert old_rt.settings.allowed_countries == frozenset({"NL", "US"})
 
 
-ALL_ISSUES = (ISSUE_GEOIP, ISSUE_HOOK, ISSUE_THRESHOLD, ISSUE_ASN, ISSUE_HOSTING_ASN)
+ALL_ISSUES = (
+    ISSUE_GEOIP,
+    ISSUE_HOOK,
+    ISSUE_THRESHOLD,
+    ISSUE_ASN,
+    ISSUE_HOSTING_ASN,
+    ISSUE_THREAT_LIST_UNAVAILABLE,
+    ISSUE_THREAT_LIST_STALE,
+    ISSUE_ABUSEIPDB_KEY,
+)
 BLOCKED_FOREIGN = "203.0.113.8"  # no country in the fake reader, AS not listed
 
 
@@ -3340,3 +3364,81 @@ async def test_jail_services_without_active_entry(hass: HomeAssistant) -> None:
         await hass.services.async_call(
             DOMAIN, "jail_list", {}, blocking=True, return_response=True
         )
+
+
+# --- threat lists wiring -------------------------------------------------------
+
+
+async def test_threat_lists_switch_default_on_and_restore(hass: HomeAssistant) -> None:
+    await _setup(hass)
+    assert hass.states.get(THREAT_LISTS).state == STATE_ON
+    assert hass.data[DOMAIN].threat_lists is True
+    await hass.services.async_call("switch", "turn_off", {"entity_id": THREAT_LISTS}, blocking=True)
+    assert hass.data[DOMAIN].threat_lists is False
+
+
+async def test_manager_created_and_configured_from_options(hass: HomeAssistant) -> None:
+    await _setup(
+        hass,
+        **{CONF_THREAT_LISTS: ["ipsum", "bogus"], CONF_ABUSEIPDB_KEY: "", CONF_IPSUM_MIN_SCORE: 3},
+    )
+    rt = hass.data[DOMAIN]
+    assert isinstance(rt.threat, ThreatLists)
+    assert rt.settings.threat_lists == frozenset({"ipsum"})
+    assert rt.settings.ipsum_min_score == 3
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert rt.threat.selection == frozenset({"ipsum"})
+    assert rt.threat.ipsum_min_score == 3
+
+
+async def test_options_change_reconfigures_lists(hass: HomeAssistant) -> None:
+    entry = await _setup(hass)
+    rt = hass.data[DOMAIN]
+    hass.config_entries.async_update_entry(
+        entry, options={**entry.options, CONF_THREAT_LISTS: ["blocklist_de"]}
+    )
+    # The selection changes synchronously in the options listener …
+    assert rt.threat.selection == frozenset({"blocklist_de"})
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert rt.threat.selection == frozenset({"blocklist_de"})
+
+
+async def test_refresh_timer_runs(hass: HomeAssistant) -> None:
+    # A time jump past 5 minutes trips the http component's config auto-revert,
+    # which calls homeassistant.restart; stub it so the test host stays alive.
+    async_mock_service(hass, "homeassistant", "restart")
+    await _setup(hass, **{CONF_THREAT_LISTS: ["ipsum"]})
+    await hass.async_block_till_done(wait_background_tasks=True)
+    refresh = ThreatLists.async_refresh  # the autouse AsyncMock
+    refresh.reset_mock()
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(minutes=31))
+    await hass.async_block_till_done()
+    refresh.assert_called()
+
+
+async def test_threat_list_repairs(hass: HomeAssistant) -> None:
+    await _setup(hass, **{CONF_THREAT_LISTS: ["blocklist_de", "abuseipdb"]})
+    await hass.async_block_till_done(wait_background_tasks=True)
+    rt = hass.data[DOMAIN]
+    lists = rt.threat
+    lists._meta["blocklist_de"] = {"last_attempt": dt_util.utcnow().isoformat()}
+    lists.key_invalid = True
+    lists._notify()
+    issue = _issue(hass, ISSUE_THREAT_LIST_UNAVAILABLE)
+    assert issue is not None and "blocklist_de" in issue.translation_placeholders["lists"]
+    assert _issue(hass, ISSUE_ABUSEIPDB_KEY) is not None
+    lists.key_invalid = False
+    lists._meta.clear()
+    lists._notify()
+    assert _issue(hass, ISSUE_THREAT_LIST_UNAVAILABLE) is None
+    assert _issue(hass, ISSUE_ABUSEIPDB_KEY) is None
+
+
+async def test_remove_deletes_threat_list_data(hass: HomeAssistant, hass_storage) -> None:
+    entry = await _setup(hass)
+    rt = hass.data[DOMAIN]
+    hass_storage[LISTS_STORE_KEY] = {"version": 1, "minor_version": 1, "key": LISTS_STORE_KEY, "data": {"lists": {}}}
+    assert await hass.config_entries.async_remove(entry.entry_id)
+    await hass.async_block_till_done()
+    assert LISTS_STORE_KEY not in hass_storage
+    assert rt.threat.selection == frozenset()

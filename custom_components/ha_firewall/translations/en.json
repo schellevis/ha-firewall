@@ -91,6 +91,9 @@
       "tripwire": {
         "name": "Tripwire"
       },
+      "threat_lists": {
+        "name": "Threat lists"
+      },
       "log_blocked": {
         "name": "Log blocked requests"
       }
@@ -121,6 +124,18 @@
     "hosting_asn_allowed": {
       "title": "HA Firewall AS allowlist contains hosting networks",
       "description": "The AS allowlist contains cloud or hosting networks: {asns}. Anyone who rents a server in these networks passes the country filter (not the login lock). Remove them under Settings unless you really need them. Only well-known providers are recognised; no warning does not mean a network is safe."
+    },
+    "threat_list_unavailable": {
+      "title": "HA Firewall threat list unavailable",
+      "description": "These selected threat lists could not be downloaded or validated yet: {lists}. Until they are available they block nothing; the other rules keep working. Check the log for the reason (network, size or format)."
+    },
+    "threat_list_stale": {
+      "title": "HA Firewall threat list out of date",
+      "description": "These threat lists have not been refreshed for more than three days: {lists}. They are still used, but they no longer reflect recent attackers."
+    },
+    "abuseipdb_key_invalid": {
+      "title": "HA Firewall: AbuseIPDB key refused",
+      "description": "AbuseIPDB refused the API key. The AbuseIPDB list is no longer refreshed until you enter a valid key under Configure → Threat lists."
     }
   },
   "services": {

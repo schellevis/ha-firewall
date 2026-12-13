@@ -35,6 +35,9 @@ async def async_setup_entry(
             FirewallSwitch(
                 entry, runtime, "tripwire", "tripwire", "mdi:alarm-light-outline"
             ),
+            FirewallSwitch(
+                entry, runtime, "threat_lists", "threat_lists", "mdi:shield-search"
+            ),
             BlockLogSwitch(
                 entry, runtime, "log_blocked", "log_blocked", "mdi:text-box-outline"
             ),

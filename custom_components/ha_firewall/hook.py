@@ -48,6 +48,7 @@ MESSAGES = {
     Rule.METHOD: "Method not allowed.",
     Rule.JAILED: "Access denied.",
     Rule.TRIPWIRE: "Access denied.",
+    Rule.THREAT_LIST: "Access denied.",
 }
 
 _HTML = (
@@ -179,6 +180,8 @@ def _build_middleware(hass: HomeAssistant) -> Callable[..., Awaitable[web.Stream
             forwarded_for=xff,
             tripwire=rt.tripwire,
             is_jailed=rt.jail.contains,
+            threat_lists=rt.threat_lists,
+            lookup_lists=rt.threat.lookup_id if rt.threat is not None else None,
         )
         if decision.allowed:
             return await handler(request)
@@ -215,6 +218,7 @@ def _build_middleware(hass: HomeAssistant) -> Callable[..., Awaitable[web.Stream
                     "path": path,
                     "method": method,
                     "rule": rule.value,
+                    "source": decision.source,
                 },
             )
             _LOGGER.warning(

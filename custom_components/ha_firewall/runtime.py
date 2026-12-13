@@ -25,11 +25,14 @@ from .const import (
     BLOCK_LOG_INTERVAL,
     CONF_ALLOWED_ASNS,
     CONF_ALLOWED_COUNTRIES,
+    CONF_IPSUM_MIN_SCORE,
     CONF_JAIL_DAYS,
+    CONF_THREAT_LISTS,
     CONF_TRUSTED_NETWORKS,
     CONF_UNLOCK_MINUTES,
     DEFAULT_ALLOWED_ASNS,
     DEFAULT_ALLOWED_COUNTRIES,
+    DEFAULT_IPSUM_MIN_SCORE,
     DEFAULT_JAIL_DAYS,
     DEFAULT_TRUSTED_NETWORKS,
     DEFAULT_UNLOCK_MINUTES,
@@ -43,6 +46,7 @@ from .rules import (
     parse_asns,
     parse_networks,
 )
+from .threatlists import ThreatLists, clamp_ipsum_score, clean_selection
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -58,6 +62,8 @@ class FirewallSettings:
     unlock_minutes: int
     allowed_asns: frozenset[int] = frozenset()
     jail_days: int = DEFAULT_JAIL_DAYS
+    threat_lists: frozenset[str] = frozenset()
+    ipsum_min_score: int = DEFAULT_IPSUM_MIN_SCORE
 
 
 @dataclass
@@ -195,6 +201,10 @@ def build_settings(options: Mapping[str, Any]) -> FirewallSettings:
             parse_asns(options.get(CONF_ALLOWED_ASNS, DEFAULT_ALLOWED_ASNS))
         ),
         jail_days=clamp_jail_days(options.get(CONF_JAIL_DAYS, DEFAULT_JAIL_DAYS)),
+        threat_lists=clean_selection(options.get(CONF_THREAT_LISTS, [])),
+        ipsum_min_score=clamp_ipsum_score(
+            options.get(CONF_IPSUM_MIN_SCORE, DEFAULT_IPSUM_MIN_SCORE)
+        ),
     )
 
 
@@ -257,12 +267,24 @@ def build_safe_settings(options: Mapping[str, Any]) -> FirewallSettings:
         jail_days = clamp_jail_days(getter(CONF_JAIL_DAYS, DEFAULT_JAIL_DAYS))
     except Exception:  # noqa: BLE001 - fallback: the default duration
         jail_days = DEFAULT_JAIL_DAYS
+    try:
+        threat_lists = clean_selection(getter(CONF_THREAT_LISTS, []))
+    except Exception:  # noqa: BLE001 - fallback: no lists
+        threat_lists = frozenset()
+    try:
+        ipsum_min_score = clamp_ipsum_score(
+            getter(CONF_IPSUM_MIN_SCORE, DEFAULT_IPSUM_MIN_SCORE)
+        )
+    except Exception:  # noqa: BLE001 - fallback: the default score
+        ipsum_min_score = DEFAULT_IPSUM_MIN_SCORE
     return FirewallSettings(
         countries,
         tuple(trusted),
         minutes,
         frozenset(asns),
         jail_days=jail_days,
+        threat_lists=threat_lists,
+        ipsum_min_score=ipsum_min_score,
     )
 
 
@@ -289,11 +311,15 @@ class FirewallRuntime:
     method_filter: bool = True
     # Gates the jail and tripwire rows (adding and blocking). Off by default.
     tripwire: bool = False
+    # Gates the threat-list row. On by default; it only matters once a list is selected.
+    threat_lists: bool = True
     # Opt-in (switch): write every blocked request to the block log file.
     log_blocked: bool = False
     stats: BlockStats = field(default_factory=BlockStats)
     # Process-wide jail; `_create_state` passes one backed by a Store.
     jail: Jail = field(default_factory=Jail)
+    # Process-wide threat-list manager; `_create_state` passes one.
+    threat: ThreatLists | None = None
     hook_installed: bool = False
     # The sensor restored the persisted count in this lifetime.
     stats_restored: bool = False
@@ -317,6 +343,7 @@ class FirewallRuntime:
         self.country_filter = True
         self.method_filter = True
         self.tripwire = False
+        self.threat_lists = True
         self.log_blocked = False
 
 

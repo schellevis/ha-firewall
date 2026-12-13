@@ -91,6 +91,9 @@
       "tripwire": {
         "name": "Struikeldraad"
       },
+      "threat_lists": {
+        "name": "Dreigingslijsten"
+      },
       "log_blocked": {
         "name": "Geblokkeerde verzoeken loggen"
       }
@@ -121,6 +124,18 @@
     "hosting_asn_allowed": {
       "title": "AS-allowlist van HA Firewall bevat hostingnetwerken",
       "description": "De AS-allowlist bevat cloud- of hostingnetwerken: {asns}. Iedereen die in deze netwerken een server huurt komt door het landenfilter (niet langs de login-lock). Verwijder ze onder Instellingen, tenzij je ze echt nodig hebt. Alleen bekende providers worden herkend; geen waarschuwing betekent niet dat een netwerk veilig is."
+    },
+    "threat_list_unavailable": {
+      "title": "HA Firewall-dreigingslijst niet beschikbaar",
+      "description": "Deze gekozen dreigingslijsten konden nog niet worden gedownload of gecontroleerd: {lists}. Zolang ze ontbreken blokkeren ze niets; de andere regels werken gewoon. Kijk in het logboek voor de reden (netwerk, grootte of formaat)."
+    },
+    "threat_list_stale": {
+      "title": "HA Firewall-dreigingslijst verouderd",
+      "description": "Deze dreigingslijsten zijn al meer dan drie dagen niet ververst: {lists}. Ze worden nog gebruikt, maar bevatten geen recente aanvallers meer."
+    },
+    "abuseipdb_key_invalid": {
+      "title": "HA Firewall: AbuseIPDB-sleutel geweigerd",
+      "description": "AbuseIPDB weigerde de API-sleutel. De AbuseIPDB-lijst wordt niet meer ververst tot je onder Configureren → Dreigingslijsten een geldige sleutel invult."
     }
   },
   "services": {
