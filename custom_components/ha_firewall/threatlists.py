@@ -239,6 +239,7 @@ STORE_KEY = "ha_firewall.threatlists"
 STORE_VERSION = 1
 REFRESH_TICK = timedelta(minutes=30)
 FAILURE_BACKOFF = timedelta(hours=1)
+MAX_RETRY_AFTER = timedelta(days=7)  # cap: a huge Retry-After must not overflow timedelta
 REQUEST_GAP = 1.0  # seconds between outbound requests (shared, incl. redirect hops)
 _MAX_REDIRECTS = 3
 _REDIRECTS = (301, 302, 303, 307, 308)
@@ -363,8 +364,12 @@ def _read(path: Path) -> str | None:
 def _write(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
-    tmp.write_bytes(data)
-    os.replace(tmp, path)
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 _RESERVATION = "abuseipdb.reserved"  # own atomic file: a failed write raises, unlike Store
@@ -653,7 +658,11 @@ class ThreatLists:
             meta.update(last_ok=True, last_success=_iso(now))
             meta.pop("pending_digest", None)
         elif result.status == 429:
-            wait = max(timedelta(seconds=result.retry_after or 3600), FAILURE_BACKOFF)
+            seconds = result.retry_after if result.retry_after and result.retry_after > 0 else 3600
+            wait = max(
+                min(timedelta(seconds=min(seconds, int(MAX_RETRY_AFTER.total_seconds()))), MAX_RETRY_AFTER),
+                FAILURE_BACKOFF,
+            )
             if spec.keyed:
                 wait = max(wait, spec.refresh)
             meta["next_allowed"] = _iso(now + wait)
@@ -687,9 +696,18 @@ class ThreatLists:
             return
         if generation != self._generation or list_id not in self.selection:
             return  # options changed or entry removed meanwhile: discard, write nothing
-        await self._hass.async_add_executor_job(
-            _write, self._directory / f"{list_id}.txt", result.body
-        )
+        try:
+            await self._hass.async_add_executor_job(
+                _write, self._directory / f"{list_id}.txt", result.body
+            )
+        except OSError as err:
+            meta.pop("pending_digest", None)
+            _LOGGER.warning(
+                "HA Firewall: list %s not stored (%s); keeping the previous version",
+                list_id,
+                type(err).__name__,
+            )
+            return
         # The file is on disk now: commit the metadata that describes it, even if
         # the options changed during the write, so disk and metadata never disagree
         # (the bytes are a validated copy of this list; the score filter is applied

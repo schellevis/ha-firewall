@@ -636,3 +636,48 @@ async def test_stale_ids(lists, aioclient_mock) -> None:
     await lists.async_refresh(t)
     assert lists.stale_ids(t + timedelta(days=2)) == ()
     assert lists.stale_ids(t + timedelta(days=3, seconds=1)) == ("blocklist_de",)
+
+
+async def test_huge_retry_after_is_capped_at_seven_days(lists, aioclient_mock) -> None:
+    aioclient_mock.get(BL_URL, status=429, headers={"Retry-After": "9" * 30})
+    await lists.async_load()
+    await _configure(lists, "blocklist_de")
+    t = dt_util.utcnow()
+    await lists.async_refresh(t)  # must not raise OverflowError
+    assert aioclient_mock.call_count == 1
+    nxt = dt_util.parse_datetime(lists._meta["blocklist_de"]["next_allowed"])
+    assert nxt == t + tl.MAX_RETRY_AFTER
+    await lists.async_refresh(t + tl.MAX_RETRY_AFTER - timedelta(seconds=1))
+    assert aioclient_mock.call_count == 1
+    await lists.async_refresh(t + tl.MAX_RETRY_AFTER + timedelta(seconds=1))
+    assert aioclient_mock.call_count == 2
+
+
+async def test_negative_retry_after_falls_back_to_the_backoff(lists, aioclient_mock) -> None:
+    aioclient_mock.get(BL_URL, status=429, headers={"Retry-After": "-5"})
+    await lists.async_load()
+    await _configure(lists, "blocklist_de")
+    t = dt_util.utcnow()
+    await lists.async_refresh(t)
+    nxt = dt_util.parse_datetime(lists._meta["blocklist_de"]["next_allowed"])
+    assert nxt == t + tl.FAILURE_BACKOFF
+
+
+async def test_list_file_write_error_skips_only_that_list(lists, aioclient_mock, caplog) -> None:
+    aioclient_mock.get(BL_URL, text=_body())
+    aioclient_mock.get(IPSUM_URL, text=_ipsum_body())
+    await lists.async_load()
+    await _configure(lists, "blocklist_de", "ipsum")
+    real_write = tl._write
+
+    def failing(path, data):
+        if path.name == "blocklist_de.txt":
+            raise PermissionError("denied")
+        real_write(path, data)
+
+    with patch.object(tl, "_write", side_effect=failing):
+        await lists.async_refresh()  # must not raise
+    assert lists.loaded_ids == frozenset({"ipsum"})
+    assert lists._meta["blocklist_de"]["last_ok"] is False
+    assert "list blocklist_de not stored (PermissionError)" in caplog.text
+    assert not (lists._directory / "blocklist_de.txt").exists()
