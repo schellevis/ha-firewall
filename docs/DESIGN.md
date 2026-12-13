@@ -24,11 +24,17 @@ Goals (as requested):
 4. **Emergency access**, both: switches in HA *and* a TOTP-protected secret unlock
    URL that temporarily allowlists the caller's IP.
 5. Repeated failed logins → blocked: delegated to HA's built-in `ip_ban`.
+6. **Tripwire and jail** (added 2026-12): repeat scanners are jailed in an own list (see "Jail").
 
 Non-goals (decided deliberately):
 
-- **No own blocklist / ban manager** — HA's `http: ip_ban_enabled` +
-  `login_attempts_threshold` already does this and sees the real IP via Nabu Casa.
+- ~~No own blocklist / ban manager~~ — dropped 2026-12. HA's `ip_ban` still handles
+  wrong passwords and wrong unlock codes, but it only reacts to failed logins. The
+  owner's block log of 2026-12-01 showed scanners rotating between cloud addresses
+  (two Google Cloud hosts with the same ~600-path wordlist four hours apart, one AWS
+  host) from allowed-country/allowed-AS space, which neither the country filter nor
+  `ip_ban` stops. The jail is a separate list, only fed by tripwire hits (never by
+  login-lock hits).
 - **Allowlist only**, no country denylist mode.
 - **No public-IP detection** (router sensor, DynDNS, "what is my IP" service): home
   access is detected via the local address. Logging in at home must therefore use
@@ -135,11 +141,14 @@ First match wins (`rules.decide`, plus row 1 in the middleware):
 3. Unlock path `/api/ha_firewall/unlock/…` → allow (handled by the unlock view). This row is before every refusing rule, so the unlock path never appears in block records.
 4. Method filter on and the method is not one of GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS → 405 (`Rule.METHOD`), with `Allow` listing those seven methods in that order. The comparison is case-sensitive. Home Assistant's C parser delivers only llhttp's upper-case methods; the pure-Python parser upper-cases. A lower-case method passed straight to `decide` is refused.
 5. IP has an unexpired unlock grant → allow.
-6. Login lock on and login path → 403.
-7. Country filter on, database loaded, and not (callback exemption on and the path is a callback route, see below), country not allowed or unknown → 403, unless the client is identified and its AS number (ASN database loaded) is on the AS allowlist → allow.
-8. Otherwise allow.
+6. Tripwire switch on, client identified and global, and jailed → 403 (`Rule.JAILED`).
+7. Tripwire switch on, client identified and global, and the path is a tripwire → 403 (`Rule.TRIPWIRE`); the middleware then counts the hit and may jail (see "Jail").
+8. Threat lists switch on, client identified and global, and the address is on a selected list → 403 (`Rule.THREAT_LIST`, `Decision.source` = lowest-bit list id). Never for local, trusted, unlocked, unidentified or non-global clients.
+9. Login lock on and login path → 403.
+10. Country filter on, database loaded, and not (callback exemption on and the path is a callback route, see below), country not allowed or unknown → 403, unless the client is identified and its AS number (ASN database loaded) is on the AS allowlist → allow.
+11. Otherwise allow.
 
-**Callback exemption (row 7).** `rules.is_callback_path` matches the exact paths in `const.CALLBACK_PATHS_EXACT`, the prefixes in `CALLBACK_PATH_PREFIXES` followed by exactly one non-empty segment that is not `.` or `..` (aiohttp's `{webhook_id}` placeholder also matches one segment), and `TELEGRAM_CALLBACK_PREFIX` followed by a canonical positive decimal bot id (Telegram registers `/api/telegram_webhooks_<bot id>`; the bare `/api/telegram_webhooks` is never requested). These routes authenticate the caller themselves, and a sender (Telegram, Alexa, Google, a webhook source) cannot be expected to come from an allowed country. The middleware passes `callback_exemption=rt.callback_exemption and not _encoded_separator(request)`: aiohttp routes on the still-encoded path while `request.path` is decoded, so a raw path containing `%2f`, `%5c` or `%2e` never gets the exemption. Only row 7 is affected: the method filter, unlock grants, trusted rows and the login lock are unchanged (no callback route is a login path). Not exempted: `/auth/token` (authenticates with user credentials and is a brute-force target), and Meraki, Foursquare and DoorBird callbacks (not core machine-to-machine routes of the verified set; use an AS allowlist entry for their network).
+**Callback exemption (row 10).** `rules.is_callback_path` matches the exact paths in `const.CALLBACK_PATHS_EXACT`, the prefixes in `CALLBACK_PATH_PREFIXES` followed by exactly one non-empty segment that is not `.` or `..` (aiohttp's `{webhook_id}` placeholder also matches one segment), and `TELEGRAM_CALLBACK_PREFIX` followed by a canonical positive decimal bot id (Telegram registers `/api/telegram_webhooks_<bot id>`; the bare `/api/telegram_webhooks` is never requested). These routes authenticate the caller themselves, and a sender (Telegram, Alexa, Google, a webhook source) cannot be expected to come from an allowed country. The middleware passes `callback_exemption=rt.callback_exemption and not _encoded_separator(request)`: aiohttp routes on the still-encoded path while `request.path` is decoded, so a raw path containing `%2f`, `%5c` or `%2e` never gets the exemption. Only row 10 is affected: the method filter, unlock grants, trusted rows, the jail, tripwire and threat-list rows and the login lock are unchanged (no callback route is a login path). Not exempted: `/auth/token` (authenticates with user credentials and is a brute-force target), and Meraki, Foursquare and DoorBird callbacks (not core machine-to-machine routes of the verified set; use an AS allowlist entry for their network).
 
 **Method filter, verified on HA 2026.11.3 / aiohttp 3.14.5.** Every `HomeAssistantView` registers only GET, POST, DELETE, PUT, PATCH, HEAD and OPTIONS (`helpers/http.py` around the method tuple), including ingress (`components/hassio/ingress.py`). The only `*` route in core is the separate HTTP→HTTPS redirect application (`components/http/server.py`). aiohttp resolves the route before middlewares run, so for any other method its 405 or 404 handler is already selected. The firewall is the innermost middleware: it replaces that response with its own and records the block. Home Assistant's auth middleware is outer and has already run. The C parser rejects method tokens outside llhttp's table (for example `TRACK`, `FOO`, and lower-case names) with 400 before any middleware, so those requests are never seen here. The filter's value is the block log, the sensor and the events, plus coverage of a custom integration that registers a `*` route. There is no ingress exemption: ingress itself only registers the seven methods.
 
@@ -173,8 +182,260 @@ only when the client is identified, the AS allowlist is non-empty, an ASN lookup
 available and the looked-up number is on the allowlist. If the ASN database is not
 loaded nothing is exempted (the country filter behaves as before). The ASN lookup runs
 only in that would-block case, so it never affects allowed countries or an empty
-allowlist, and never the login lock (row 6 precedes row 7, so a login path from an
+allowlist, and never the login lock (the login row precedes the country row, so a login path from an
 allowlisted AS is still blocked).
+
+## Jail
+
+`jail.py`; the middleware consults it synchronously (dict operations, no I/O).
+Gated by the `tripwire` switch (default off) for identified, global clients only.
+
+- **Key**: an IPv4 address, or the IPv6 /64 (`rules.source_key`, built from the
+  integer value so a client-chosen scope id never survives).
+- **Corroboration**: a client is jailed on its second tripwire hit within 10 minutes.
+  A hit with `Sec-Fetch-Site` present and not `none`/`same-origin` is answered 403 but
+  not counted, so a lure (`<img src=…/.git/HEAD>` in a page or mail) cannot jail the
+  owner. Local, trusted and unlocked clients and non-global addresses are never jailed.
+- **Caps**: 10,000 entries and 10,000 hit counters in `OrderedDict`s; the oldest is
+  evicted in O(1). Expired entries are dropped lazily on lookup and by a daily purge.
+  `jail_days` 0 = permanent; changing the option affects new entries only.
+- **Store** (`.storage/ha_firewall.jail`, private, atomic, delayed save 10 s): the
+  entry holds `since`, `until`, the tripwire *category* and the country, never the path.
+  The load is gated: changes before the load finishes are kept and merged
+  (the longer `until` wins, permanent beats everything); releases made before the load
+  are applied to the stored data, also when the key was jailed again meanwhile. After a
+  load error the jail stays memory-only and the file is left untouched. Stored keys with
+  `%`, a non-global address or a wrong prefix are skipped. Shutdown flushes the pending
+  save; removing the entry deletes the file.
+- **Release**: a successful TOTP unlock releases the address; admin services
+  `jail_release` (`ip` or `all`) and `jail_list`.
+- **Announcements** (notification, event, log line) go through the global emission
+  budget, name the canonical key and the category, never the request path.
+- **Dry run** uses the read-only `Jail.peek` and skips non-global clients, so it has no
+  side effects.
+
+## Threat lists
+
+`threatlists.py`; opt-in, off until the owner selects a list. Row 8 of the decision
+order; the middleware only calls `ThreatLists.lookup_id` (pure dict lookups, no I/O).
+
+- **Catalogue and choice.** Three host-only sources, fixed in code (`CATALOGUE`):
+  `abuseipdb` (own key, top 10 000 highest-confidence recent reports, door-safe),
+  `blocklist_de` (`lists.blocklist.de/lists/all.txt`) and `ipsum` (minimum score option
+  `ipsum_min_score`, 1–8, default 2). Evidence for the choice:
+  `.paseo-autopilot/20261213T081017Z-threatlists/decisions/D1-sources.md`. On
+  2026-12-13 no free list held the owner's three cloud scanners at the default
+  thresholds; the AbuseIPDB free list (9 999 addresses) held 0 of 3 although all three
+  scored 100; IPsum level 1 held 2 of 3. Not added: Spamhaus DROP (networks only, 0/3),
+  CrowdSec, GreenSnow ("reproduction strictly prohibited"), CINS, Emerging Threats,
+  Binary Defense, FireHOL (L1 contains private and bogon ranges, unsafe). The
+  `door_safe` flag is recorded only; the front door (phase 3) is not built.
+- **Download rules.** Generic `User-Agent`; https on every hop, redirects only within
+  the source's own host (manual, at most 3); the keyed AbuseIPDB request follows no
+  redirect (a redirect is a failed fetch); status 200 or 304 (401/403 mean a key refusal
+  for AbuseIPDB only); conditional `If-None-Match`/`If-Modified-Since` when known;
+  streamed with a 16 MiB cap; 60 s timeout; at most one outbound request per second
+  overall, enforced by a shared monotonic deadline across lists, hops and refresh runs.
+  Decoding, parsing, validation, comparison and the digest run in the executor.
+- **Validation.** Host lines only (a line with `/` is invalid); distinct valid global
+  hosts are counted (non-global are dropped, not invalid). The file is rejected, and the
+  previous version kept, when it looks like HTML, more than 1 % of non-comment lines are
+  invalid, it has fewer than 1 000 or more than 500 000 distinct valid hosts (IPsum:
+  counted over all scores, before the score filter), or the distinct set changes by more
+  than 50 % against the previous accepted version. A large change is accepted only after
+  two **consecutive** downloads with the same digest; a 304, an invalid or a different
+  download in between resets the candidate.
+- **Refresh and backoff.** A 30-minute timer asks each selected list whether it is due:
+  abuseipdb and blocklist_de 6 h, ipsum 24 h. A public list waits at least 1 h after a
+  failure. On 429 the wait is the longer of `Retry-After` (1 h when absent) and 1 h; for
+  AbuseIPDB also at least 6 h. AbuseIPDB's free key allows 5 calls a day; the 6 h floor
+  (at most 4 a day) is persisted **before** the request leaves, in its own atomically
+  written file, so it holds after failures and restarts. On 401/403 the integration stops
+  calling until the key changes and raises Repairs `abuseipdb_key_invalid`; the refusal
+  survives restarts as a short non-reversible key fingerprint, never the key.
+- **Storage.** The last attempt, success, ETag and Last-Modified per list live in the
+  `Store` `ha_firewall.threatlists`; the raw files are written atomically (`.tmp` plus
+  `os.replace`) in a `threatlists` directory beside the GeoIP files and loaded again on
+  start. Removing the entry deletes the store and the directory.
+- **Retry-After cap.** `MAX_RETRY_AFTER` is 7 days. On HTTP 429 a positive
+  `Retry-After` is capped at 7 days before the `timedelta` is built, so a huge
+  header cannot raise `OverflowError`. A missing, zero or negative value is treated
+  as 1 hour. The wait is still at least the 1 hour failure backoff, and for
+  AbuseIPDB at least 6 hours, as in the refresh bullet above.
+- **Raw-file write errors.** `_write` removes its `.tmp` file and re-raises on
+  `OSError`. For a list body, the caller drops that list's `pending_digest`, logs
+  only the list id and `type(err).__name__`, keeps the previous raw file, and
+  continues with the other selected lists. The same helper writes the AbuseIPDB
+  reservation file; if that write fails, the keyed request is not sent.
+- **Index.** `dict[int, int]` per IP version, address → bitmask of list ids, built in
+  the executor and swapped in one assignment. A lookup intersects the mask with the
+  current selection, so a deselected list stops blocking at once
+  (`ThreatLists.set_selection`, called synchronously from the options listener); an
+  in-flight download or rebuild for an older configuration is discarded by a generation
+  check before the disk write and before publishing.
+- **Fail-open and Repairs.** A list that never loaded blocks nothing. Repairs:
+  `threat_list_unavailable` (selected but not loaded or failing), `threat_list_stale`
+  (last success older than 3 days) and `abuseipdb_key_invalid`. Placeholders carry list
+  names only, never the key.
+- **Key storage and hygiene.** The key is a credential: it lives in the entry options
+  (`abuseipdb_key`) and in a private attribute of `ThreatLists`, excluded from `repr`;
+  the options form never pre-fills it; it is sent only as the `Key` header to
+  `https://api.abuseipdb.com/…`; it never appears in a log line, exception message,
+  event, entity attribute, Repairs placeholder, block log or test output (errors log the
+  list id plus `type(err).__name__` or the HTTP status). The e2e passes a real key through
+  stdin, redacted (see `docs/TESTING.md`).
+
+## Front door
+
+`frontdoor.py`. Optional (`FirewallRuntime.front_door`, default off; `reset_flags`
+sets it off). It applies the path-independent rules to Nabu Casa Remote UI
+connections before Home Assistant's TLS handshake. Direct connections are not
+attached. `check_policy` does no I/O and starts no executor job.
+
+The catalogue note above, that `door_safe` is recorded only and that the front
+door is not built, is the phase-2 wording and is left as it was written. This
+section is the phase-3 behaviour: `ThreatLists.door_id` consults `door_safe`.
+
+### Mechanism
+
+Checked against snitun 0.47.0, hass-nabucasa 2.7.0 (image 2026.10.4) and 2.9.0
+(image 2026.12.0b3), and the Home Assistant 2026.11.3 sources installed in
+`.venv` (line references from the front-door plan's verified facts):
+
+- `hass_nabucasa/remote.py:421-431` (`load_backend`) builds
+  `SniTunClientAioHttp` and calls `await self._snitun.start()` with no access
+  list, and sets `is_cloud_request`. `close_backend` sets `_snitun = None`.
+- `snitun/utils/aiohttp_client.py`: `start(access_list=None)` creates a
+  `TransportConnector` and stores it on `self._connector`. The connector keeps
+  the policy in `_access_list`.
+- `snitun/client/connector.py`: `handler` calls
+  `_access_list.check_policy(channel.ip_address)` before `_handle_connection`
+  (the TLS upgrade). On `False` it logs `Block request from %s per policy`
+  (logger `snitun.client.connector`) and deletes the channel.
+- Home Assistant forwards every `remote_*` dispatcher message as
+  `async_dispatcher_send(hass, "cloud_remote_update", data)`
+  (`homeassistant/components/cloud/const.py`, `DISPATCHER_REMOTE_UPDATE`).
+  The integration listens for the literal string `cloud_remote_update`
+  (`SIGNAL_CLOUD_REMOTE_UPDATE` in `const.py`). It does not import
+  `homeassistant.components.cloud`.
+- `hass.data["cloud"]` is the Cloud object; `.remote` is the `RemoteUI`.
+- snitun's `AccessList` uses slots, so the policy is a subclass rather than a
+  patched instance. A default `AccessList()` (action ALLOW, empty networks)
+denies everyone. `FrontDoorPolicy` keeps identity equality and hashing: the
+dataclass base would compare field values and would not be hashable. The
+owned connector is held with a `weakref`, not the policy.
+
+### Decision order
+
+`FrontDoorPolicy.check_policy` never raises. A wrapped foreign `AccessList` is
+asked first. Its denial is returned unchanged: not recorded, and snitun's
+warning for it is not suppressed. An exception from the foreign list is logged
+at most once per 60 seconds and then treated as allow, after which our rules
+run. First match wins:
+
+1. Front-door switch off, or no active firewall → allow.
+2. Unspecified address or a non-global address → allow (the HTTP middleware
+   decides). `parse_ip` unwraps an IPv4-mapped IPv6 address first.
+3. Trusted network → allow.
+4. Active unlock grant → allow.
+5. Tripwire switch on and the address is jailed → deny `jailed`.
+6. Present in Home Assistant's `ip_bans_lookup`, read on every call (the ban
+   manager may be absent) → deny `ip_ban`. An IPv4 address is also looked up
+   as its IPv4-mapped IPv6 form.
+7. Threat-lists switch on and `ThreatLists.door_id` returns a list id → deny
+   `threat_list` (the event `source` is that list id).
+8. Option `front_door_country` on, country-filter switch on, GeoIP loaded,
+   country known and not allowed, and the AS is not on the allowlist → deny
+   `country`. An unknown country → allow (the HTTP country filter decides).
+9. Otherwise allow.
+
+An exception in our decision fails open (allow) and is logged at most once per
+60 seconds. An exception while recording a denial that was already decided
+stays a denial: the one-shot suppression slot for that address is dropped and
+the error is logged.
+
+### Recording and the snitun log filter
+
+Denials go through `hook.record_block` with rule `door:jailed`, `door:ip_ban`,
+`door:threat_list` or `door:country`, method `-`, path `-` and `via` `remote_ui`
+(the door only sees Remote UI connections). The callback exemption needs the path
+and therefore never applies at the door. The same
+throttle as HTTP blocks applies to the event and the Home Assistant log; the
+blocked-requests file is not throttled. Before `record_block`, the policy notes
+the address on a shared `_OwnDenials` filter (one slot per address, at most
+1024). That filter is attached to logger `snitun.client.connector` and drops
+the next `Block request from %s per policy` record for exactly that address.
+A foreign list's denial is not noted, so snitun's own warning for it stays.
+
+### Attach, reconcile, detach
+
+`FrontDoor` is created in `_create_state` and stored on `FirewallRuntime.door`.
+One `@callback` listener per process is registered there on
+`cloud_remote_update`. `async_reconcile` runs from `async_setup_entry`, from
+that signal, from the options-changed listener, and from `FrontDoorSwitch`
+when the flag changes.
+
+Each attachment gets its own `FrontDoorPolicy`, wrapping the access list that
+connector already held. Replacing the connector does not move one connector's
+foreign list onto another. Reconcile builds the weak reference, installs the
+log filter and builds the new policy before it writes `_access_list`. If that
+write fails, only what that attempt changed is rolled back, and the previous
+connector's list is restored only when it still holds our previous policy. If
+the connector already holds our current policy, nothing is reinstalled. A
+stale policy of ours is unwrapped once so it is not wrapped again.
+
+Switch off: reconcile installs nothing. A policy that is already installed
+stays, and `check_policy` returns allow while the switch is off. Detach runs
+only in `end_lifetime` (not on every unload). It writes the wrapped foreign
+list back onto the owned connector and removes the log filter. A reload keeps
+the door, because the policy reads `active()`.
+
+No `cloud` entry, or a backend that is not loaded (`_snitun` or `_connector`
+is `None`), is a no-op and is not a Repair. A missing attribute, or an access
+list that is not an `AccessList`, sets `unavailable`. While the switch is on,
+`async_reconcile` then creates Repairs issue `front_door_unavailable`; turning
+the switch off deletes it. HTTP filtering is unchanged. If `snitun` cannot be
+imported, `SNITUN_AVAILABLE` is false, no policy object is created, reconcile
+returns immediately and no Repair is raised.
+
+### Private attributes
+
+The attach path reads `hass.data["cloud"].remote._snitun._connector._access_list`.
+Those names are private to hass-nabucasa and snitun. A cloud update that
+renames them makes the door unavailable (the Repair above) rather than
+attaching to the wrong object. `tests/test_frontdoor_contract.py` pins the
+signal by reading `homeassistant/components/cloud/const.py` and `client.py` as
+text (it does not import `homeassistant.components.cloud`), pins `_connector`
+from the installed `SniTunClientAioHttp` source, and runs a real
+`TransportConnector` plus `RemoteUI.load_backend` with stubbed registration.
+Run that file on `.venv` and on `.venv-2026.12b` after a snitun, hass-nabucasa
+or cloud upgrade.
+
+### Recorded interpretations
+
+1. Door-safe list use is `ThreatLists.door_id(ip, now)`: selected, loaded,
+   `door_safe`, and last success within `STALE_AFTER` (3 days). A loaded list
+   with no recorded last success is not used. Only AbuseIPDB has `door_safe`.
+2. `ip_bans_lookup` is checked for the unwrapped address and, for IPv4, for
+   `::ffff:` plus that address.
+3. Recorded rule names are `door:jailed`, `door:ip_ban`, `door:threat_list`
+   and `door:country`. Method and path are `-`.
+4. Switch off: reconcile installs nothing new; an installed policy stays and
+   answers allow. Detach only in `end_lifetime`.
+5. If snitun cannot be imported, the door is inert: no policy and no Repairs
+   issue.
+
+### Fail-open choices
+
+- An exception in our decision allows the connection. The HTTP rules still run
+  after TLS.
+- An exception in a wrapped foreign list is treated as allow, then our rules run.
+- An unknown country is allowed at the door.
+- Non-global and unspecified addresses are allowed at the door.
+- A missing snitun install leaves the door inert. The HTTP firewall is unchanged.
+- A failure while recording a denial does not turn that denial into an allow.
+- An unexpected connector shape installs nothing and raises
+  `front_door_unavailable` while the switch is on.
 
 ## TOTP unlock
 
@@ -545,8 +806,33 @@ unlock after possible exposure. The replay record holds only `sha256(secret)[:16
 
 ## Known limitations and open issues
 
+- **Unspecified addresses** (`0.0.0.0`, `::`): `parse_ip` returns `None`, so the client
+  is unidentified and cannot unlock or be jailed. Reason: snitun peers below protocol 2
+  send every IPv6 visitor as `0.0.0.0` (`snitun/multiplexer/channel.py:321-325`;
+  IPv6 visitors were added in NabuCasa/snitun#484/#490, shipped in snitun 0.47.0), and
+  invalid address bytes also decode to `0.0.0.0` (`snitun/utils/ipaddress.py:38-41`);
+  otherwise `0.0.0.0` would be one shared identified client with a shared grant and
+  jail entry. Whether Remote UI uses protocol 2 is decided by Nabu Casa's backend and
+  is not verified; the Remote UI servers have no AAAA record (2026-12-03).
+- **Threat-list limits.** blocklist.de's terms are silent on automated downloads
+  except for an undefined "too large volume" clause; a single installation downloading
+  every 6 hours with conditional requests is modest, but at fleet scale the operator
+  (one person, Cloudflare-fronted) might object. IPsum level 1 is aggressive (about four
+  times the entries) and can list innocent shared addresses. Every list lags behind
+  rotating cloud scanners: on 2026-12-13 none of the free lists held the owner's three
+  scanners at the default thresholds, so the jail is the answer for those, not the lists.
+
+- **Shared addresses** (CGNAT, NAT64/464XLAT on IPv6-only mobile networks, hotel Wi-Fi)
+  are jailed for everyone behind them. Mitigations: two-hit corroboration, the unlock
+  exemption, the `Sec-Fetch-Site` check.
+- A tripwire hit already inside the middleware chain is evaluated before its jail entry
+  exists; the first jailing hit is a 403 anyway (tripwire row), so nothing leaks.
+
 - Nabu Casa Remote UI and a physical Companion app were not tested live (E2E
   simulates foreign clients via trusted-proxy `X-Forwarded-For`).
+- The front door is also exercised by the local snitun harness in
+  `docs/TESTING.md` (not a live Nabu Casa connection). That run checks the door
+  before TLS, including that `X-Forwarded-For` is ignored on that path.
 - Already-open websockets are not closed when a grant expires or a switch is turned on.
 - A grant is per IP address, not per person: everyone behind the same public
   address (CGNAT, hotel/office Wi-Fi) passes during the grant (review #19).
@@ -594,3 +880,16 @@ unlock after possible exposure. The replay record holds only `sha256(secret)[:16
   leaked URL); rejecting host bits and `/0` in trusted networks; putting the
   authorization-code exchange on `/auth/token` under the login lock; reporting a
   failed record write in the TOTP reset flow.
+- Test gaps found by mutation testing during the lifecycle refactor (code present
+  and correct by inspection, but removing it fails no test): the switch's
+  `active()` guard, `UnlockView._resolve` answering 404 without an enabled entry,
+  the start guard of `_async_sync_asn`, and the unlock view taking trusted
+  networks from the settings. The disable-during-ASN-sync test gates before
+  `_async_sync_asn` starts rather than inside the ASN load.
+- Cosmetic follow-ups: some `tests/test_init.py` docstrings still mention the
+  removed periodic owner check and the "publication" of a runtime (one test keeps
+  a now meaningless `async_fire_time_changed(+2 min)`); `tests/test_hook.py`
+  leaves an empty `/tmp/hafw-hook-*` directory per bare-runtime test; the
+  `GeoIPDatabase` docstring in `geoip.py` states the close/race guarantee more
+  strongly than the code gives (see "Database-owned, race-safe work" for the
+  exact behaviour).
