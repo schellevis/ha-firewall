@@ -217,6 +217,27 @@ def main():
     r = client("GET", "/api/", xff=us_ip2, bearer=access)
     expect("US2 with country filter on again: blocked", r["status"] == 403, r)
 
+    # --- tripwire and jail (nl_ip: global, allowed country) ---
+    r = host("POST", "/api/services/switch/turn_on", "json", {"entity_id": "switch.ha_firewall_tripwire"}, bearer=access)
+    expect("tripwire switched on", r["status"] == 200, r)
+    r = client("GET", "/.env", xff=nl_ip)
+    expect("NL: first tripwire hit -> 403", r["status"] == 403 and "Access denied" in r["body"], r)
+    r = client("GET", "/api/", xff=nl_ip, bearer=nl_access)
+    expect("NL after one hit: still allowed (corroboration)", r["status"] == 200, r)
+    r = client("GET", "/.git/HEAD", xff=nl_ip)
+    expect("NL: second tripwire hit -> 403", r["status"] == 403, r)
+    r = client("GET", "/api/", xff=nl_ip, bearer=nl_access)
+    expect("NL jailed: API blocked (403 JSON, generic message)", r["status"] == 403 and "Access denied." in r["body"] and nl_ip not in r["body"], r)
+    r = host("POST", "/api/services/ha_firewall/jail_list?return_response", "json", {}, bearer=access)
+    listed = json.loads(r["body"]).get("service_response", {}).get("entries", []) if r["status"] == 200 else []
+    expect("jail_list returns the NL address with category vcs", any(e.get("address") == nl_ip and e.get("category") == "vcs" for e in listed), r)
+    r = host("POST", "/api/services/ha_firewall/jail_release", "json", {"ip": nl_ip}, bearer=access)
+    expect("jail_release accepted", r["status"] == 200, r)
+    r = client("GET", "/api/", xff=nl_ip, bearer=nl_access)
+    expect("NL released: API allowed again", r["status"] == 200, r)
+    r = host("POST", "/api/services/switch/turn_off", "json", {"entity_id": "switch.ha_firewall_tripwire"}, bearer=access)
+    expect("tripwire switched off", r["status"] == 200, r)
+
     # --- log hygiene ---
     logtxt = subprocess.run(["docker", "logs", "hafw-e2e-ha"], capture_output=True, text=True)
     full = logtxt.stdout + logtxt.stderr
