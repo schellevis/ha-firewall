@@ -50,7 +50,7 @@ from .const import (
     MIN_UNLOCK_MINUTES,
     UNLOCK_PATH_PREFIX,
 )
-from .hook import forwarded_for
+from .hook import forwarded_for, is_remote_ui_request
 from .rules import (
     AsnInfo,
     check,
@@ -209,6 +209,7 @@ _CHECK_KEYS = (
     "local",
     "trusted",
     "unlocked",
+    "remote_ui",
     "login_lock",
     "country_filter",
     "login_result",
@@ -376,6 +377,7 @@ class FirewallOptionsFlow(_TotpStepMixin, OptionsFlow):
             "local": mark(result.local),
             "trusted": mark(result.trusted),
             "unlocked": mark(result.unlocked),
+            "remote_ui": mark(is_remote_ui_request()),
             "login_lock": mark(rt.login_lock),
             "country_filter": mark(rt.country_filter),
             "login_result": _YES if result.login.allowed else _BLOCKED,

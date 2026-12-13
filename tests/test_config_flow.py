@@ -30,6 +30,7 @@ from custom_components.ha_firewall.const import (
     CONF_UNLOCK_MINUTES,
     DOMAIN,
 )
+from custom_components.ha_firewall import hook as hook_module
 from custom_components.ha_firewall.rules import AsnInfo
 from custom_components.ha_firewall.unlock import UNLOCK_MANAGER_KEY, verify_totp
 
@@ -691,3 +692,27 @@ async def test_check_connection_asn_address_unknown(hass: HomeAssistant) -> None
     assert ph["asn_db"] == "2026-11"
     assert ph["asn_allowed"] == "—"
     assert ph["access_result"] == "⛔"
+
+
+@pytest.mark.parametrize(("marker", "mark"), [(True, "✅"), (False, "❌")])
+async def test_check_connection_remote_ui(
+    hass: HomeAssistant, marker: bool, mark: str
+) -> None:
+    """The Remote UI line follows the request-context marker."""
+    entry = await _entry(hass)
+
+    class _Marker:
+        def get(self) -> bool:
+            return marker
+
+    with patch.object(hook_module, "_is_cloud_request", _Marker()):
+        ph = (await _open_check(hass, entry))["description_placeholders"]
+    assert ph["remote_ui"] == mark
+
+
+async def test_check_connection_remote_ui_no_entry(hass: HomeAssistant) -> None:
+    """Without an active entry every placeholder, remote_ui included, is a dash."""
+    entry = await _entry(hass)
+    with patch("custom_components.ha_firewall.config_flow.active", return_value=None):
+        ph = (await _open_check(hass, entry))["description_placeholders"]
+    assert ph["remote_ui"] == "—"

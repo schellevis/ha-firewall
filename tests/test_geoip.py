@@ -177,7 +177,8 @@ async def test_rejections(hass, db, gdir, tmp_path, aioclient_mock, freezer, cas
             p.stop()
     assert_old_intact(db, gdir, old)
     assert db.lookup(ip_address("8.8.8.8")) == "US"
-    assert called == []
+    assert called == [1]  # the completed attempt notifies; no swap
+    assert db.update_attempted is True
 
 
 async def test_limit_boundaries_accepted(db, tmp_path, aioclient_mock, freezer):
@@ -204,7 +205,7 @@ async def test_cache_cleared_and_listener_on_swap(
     assert db.lookup(ip_address("145.97.1.1")) == "NL"
     aioclient_mock.get(URL_NOV, content=make_gz(tmp_path, NEW_MAP))
     assert await db.async_update() is True
-    assert called == [1, 1]
+    assert called == [1, 1, 1]  # swap + completed attempt
     assert db.lookup(ip_address("145.97.1.1")) == "DE"
     assert db.month == "2026-11"
 
@@ -601,3 +602,60 @@ async def test_download_rejects_non_https_final_url(
     ):
         assert await db.async_update() is False
     assert not db.loaded
+
+
+# --- update_attempted (Repairs grace) -----------------------------------------
+
+
+async def test_update_attempted_after_completed_attempts(
+    db, tmp_path, aioclient_mock, freezer
+):
+    freezer.move_to("2026-11-29 12:00:00")
+    called = []
+    db.async_add_listener(lambda: called.append(db.update_attempted))
+    assert db.update_attempted is False
+    aioclient_mock.get(URL_NOV, status=500)
+    assert await db.async_update() is False
+    assert db.update_attempted is True
+    assert called == [True]  # listeners re-evaluate after a failed attempt
+    # A later successful update keeps the flag.
+    aioclient_mock.clear_requests()
+    aioclient_mock.get(URL_NOV, content=make_gz(tmp_path))
+    assert await db.async_update() is True
+    assert db.update_attempted is True
+
+
+async def test_update_attempted_when_attempt_raises(db, freezer):
+    freezer.move_to("2026-11-29 12:00:00")
+    with patch.object(db, "_update_locked", side_effect=RuntimeError("boom")):
+        with pytest.raises(RuntimeError):
+            await db.async_update()
+    assert db.update_attempted is True
+
+
+async def test_update_attempted_not_set_when_stale(
+    hass, db, tmp_path, aioclient_mock, freezer
+):
+    freezer.move_to("2026-11-29 12:00:00")
+    aioclient_mock.get(URL_NOV, content=make_gz(tmp_path))
+    called = []
+    db.async_add_listener(lambda: called.append(1))
+    gate = Gate(geoip._install)
+    with patch.object(geoip, "_install", gate):
+        task = asyncio.create_task(db.async_update(NOV))
+        await wait_started(hass, gate)
+        db.close()
+        called.clear()
+        gate.release.set()
+        assert await task is False
+    assert db.update_attempted is False
+    assert called == []
+
+
+async def test_close_resets_update_attempted(db, aioclient_mock, freezer):
+    freezer.move_to("2026-11-29 12:00:00")
+    aioclient_mock.get(URL_NOV, status=500)
+    await db.async_update()
+    assert db.update_attempted is True
+    db.close()
+    assert db.update_attempted is False

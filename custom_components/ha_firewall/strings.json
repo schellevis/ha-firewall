@@ -56,7 +56,7 @@
       },
       "check_connection": {
         "title": "Check my connection",
-        "description": "What the firewall sees and decides for the browser you are using now. Nothing is changed.\n\n**IP address:** `{ip}`\n**Country:** {country} (database: {geoip}; allowed: {allowed})\n**Network:** {asn} (AS database: {asn_db}; on the AS allowlist: {asn_allowed})\n\nLocal network: {local}\nTrusted network: {trusted}\nTemporarily unlocked: {unlocked}\n\nLogin lock on: {login_lock}\nCountry filter on: {country_filter}\n\n**Login page reachable from here:** {login_result}\n**Rest of Home Assistant reachable from here:** {access_result}\n\nCountry — means the database does not know this address (for example Tailscale/CGNAT 100.64.0.0/10 or a VPN or custom Docker subnet). If this is your own network and it is blocked, add it to the trusted networks under Settings. The IP address is the one Home Assistant sees: behind a reverse proxy or Docker port mapping that may be the proxy, not you. Network — means the AS is unknown or the AS database is not loaded; it is only downloaded while the AS allowlist is not empty. To find your carrier's AS number, look up your public address with a whois/ASN lookup service while connected through that carrier."
+        "description": "What the firewall sees and decides for the browser you are using now. Nothing is changed.\n\n**IP address:** `{ip}`\n**Country:** {country} (database: {geoip}; allowed: {allowed})\n**Network:** {asn} (AS database: {asn_db}; on the AS allowlist: {asn_allowed})\n\nLocal network: {local}\nTrusted network: {trusted}\nTemporarily unlocked: {unlocked}\nVia Nabu Casa Remote UI: {remote_ui}\n\nLogin lock on: {login_lock}\nCountry filter on: {country_filter}\n\n**Login page reachable from here:** {login_result}\n**Rest of Home Assistant reachable from here:** {access_result}\n\nCountry — means the database does not know this address (for example Tailscale/CGNAT 100.64.0.0/10 or a VPN or custom Docker subnet). If this is your own network and it is blocked, add it to the trusted networks under Settings. The IP address is the one Home Assistant sees: behind a reverse proxy or Docker port mapping that may be the proxy, not you. Network — means the AS is unknown or the AS database is not loaded; it is only downloaded while the AS allowlist is not empty. To find your carrier's AS number, look up your public address with a whois/ASN lookup service while connected through that carrier."
       },
       "reset_unlock": {
         "title": "Reset emergency unlock",
@@ -84,6 +84,9 @@
       "method_filter": {
         "name": "Method filter"
       },
+      "callback_exemption": {
+        "name": "Callbacks bypass country filter"
+      },
       "log_blocked": {
         "name": "Log blocked requests"
       }
@@ -102,6 +105,10 @@
     "hook_failed": {
       "title": "HA Firewall could not attach to the web server",
       "description": "The firewall could not attach to the web server and is NOT protecting Home Assistant. Check the logs and report the Home Assistant version."
+    },
+    "compat_changed": {
+      "title": "HA Firewall needs an update for this Home Assistant version",
+      "description": "Home Assistant changed internals that HA Firewall's emergency unlock uses: {surfaces}. The firewall rules keep working. Depending on what changed, wrong unlock codes may not be counted towards Home Assistant's own login ban (HA Firewall's own unlock limits still apply), or the unlock page only accepts form submissions that declare their size. Update HA Firewall."
     },
     "geoip_unavailable": {
       "title": "HA Firewall country database unavailable",

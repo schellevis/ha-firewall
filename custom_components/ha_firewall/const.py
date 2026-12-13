@@ -17,6 +17,23 @@ CONF_ENROLLED_COUNTER = "enrolled_counter"
 UNLOCK_PATH_PREFIX = "/api/ha_firewall/unlock/"
 LOGIN_PATHS_EXACT = frozenset({"/auth/authorize", "/auth/login_flow", "/auth/providers"})
 LOGIN_PATH_PREFIXES = ("/auth/login_flow/",)
+# Machine-to-machine callback routes of core integrations (verified against
+# HA 2026.11.3). The callback-exemption switch lets them bypass the country
+# filter only; each route authenticates its caller itself.
+CALLBACK_PATHS_EXACT = frozenset(
+    {
+        "/api/alexa",
+        "/api/alexa/smart_home",
+        "/api/google_assistant",
+        "/api/notify.html5/callback",
+    }
+)
+# Prefix routes: the remainder must be exactly one non-empty path segment.
+CALLBACK_PATH_PREFIXES = ("/api/webhook/", "/api/alexa/flash_briefings/")
+# Telegram registers `/api/telegram_webhooks_<bot id>` (telegram_bot/webhooks.py
+# `_get_webhook_url`: f"{TELEGRAM_WEBHOOK_URL}_{bot.id}"); the remainder is the
+# numeric bot id.
+TELEGRAM_CALLBACK_PREFIX = "/api/telegram_webhooks_"
 # Methods every Home Assistant view registers. Order is the Allow header.
 ALLOWED_METHODS = frozenset(
     {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
@@ -26,6 +43,7 @@ EVENT_BLOCKED = "ha_firewall_blocked"
 EVENT_UNLOCKED = "ha_firewall_unlocked"
 ISSUE_THRESHOLD = "login_attempts_threshold_disabled"
 ISSUE_HOOK = "hook_failed"
+ISSUE_COMPAT = "compat_changed"
 ISSUE_GEOIP = "geoip_unavailable"
 GEOIP_DIR = "ha_firewall"
 GEOIP_FILE = "dbip-country-lite.mmdb"

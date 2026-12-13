@@ -11,6 +11,7 @@ from custom_components.ha_firewall.rules import (
     check,
     decide,
     format_asn,
+    is_callback_path,
     is_login_path,
     is_unlock_path,
     parse_asn,
@@ -24,7 +25,8 @@ from custom_components.ha_firewall.rules import (
 
 def run(remote, path="/", *, trusted=(), unlocked=(), login_lock=True,
         country_filter=True, countries=None, allowed=frozenset({"NL"}),
-        use_lookup=True, method="GET", method_filter=False):
+        use_lookup=True, method="GET", method_filter=False,
+        callback_exemption=False):
     consulted = []
 
     def is_unlocked(ip):
@@ -39,6 +41,7 @@ def run(remote, path="/", *, trusted=(), unlocked=(), login_lock=True,
         login_lock=login_lock, country_filter=country_filter,
         lookup_country=lookup, allowed_countries=allowed,
         method=method, method_filter=method_filter,
+        callback_exemption=callback_exemption,
     )
     return d, consulted
 
@@ -621,3 +624,77 @@ def test_unlock_path_precedes_method_filter() -> None:
         method="PROPFIND", method_filter=True, countries=C,
     )
     assert d.allowed and d.rule is None
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/api/webhook/abc123",
+        "/api/alexa",
+        "/api/alexa/smart_home",
+        "/api/alexa/flash_briefings/daily",
+        "/api/google_assistant",
+        "/api/notify.html5/callback",
+        "/api/telegram_webhooks_123456789",
+    ],
+)
+def test_is_callback_path_true(path: str) -> None:
+    assert is_callback_path(path) is True
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/api/webhook",
+        "/api/webhook/",
+        "/api/webhookx/abc",
+        "/api/webhook/a/b",
+        "/api/webhook/..",
+        "/api/webhook/.",
+        "/api/alexax",
+        "/api/alexa/",
+        "/api/alexa/smart_homex",
+        "/api/alexa/flash_briefings/",
+        "/API/webhook/abc",
+        "/api/telegram_webhooks",
+        "/api/telegram_webhooks/",
+        "/api/telegram_webhooks_",
+        "/api/telegram_webhooks_12a",
+        "/api/telegram_webhooks_1/x",
+        "/api/telegram_webhooks_-5",
+        "/api/telegram_webhooks_0",
+        "/api/telegram_webhooks_007",
+        "/api/telegram_webhooks_\u0661\u0662",
+        "/api/google_assistant/",
+        "/auth/login_flow",
+        "/",
+    ],
+)
+def test_is_callback_path_false(path: str) -> None:
+    assert is_callback_path(path) is False
+
+
+def test_decide_callback_exemption_skips_country_filter() -> None:
+    path = "/api/webhook/abc"
+    d, _ = run(PUBLIC_US, path, method="POST", countries=C, callback_exemption=True)
+    assert d.allowed and d.rule is None
+    d, _ = run(PUBLIC_US, path, method="POST", countries=C, callback_exemption=False)
+    assert d == Decision(False, Rule.COUNTRY, "US")
+
+
+def test_decide_callback_exemption_only_for_callback_paths() -> None:
+    d, _ = run(PUBLIC_US, "/api/states", countries=C, callback_exemption=True)
+    assert d == Decision(False, Rule.COUNTRY, "US")
+
+
+def test_decide_callback_exemption_keeps_method_filter() -> None:
+    d, _ = run(
+        PUBLIC_US, "/api/webhook/abc", method="TRACE", method_filter=True,
+        countries=C, callback_exemption=True,
+    )
+    assert d == Decision(False, Rule.METHOD)
+
+
+def test_decide_callback_exemption_keeps_login_lock() -> None:
+    d, _ = run(PUBLIC_US, "/auth/login_flow", countries=C, callback_exemption=True)
+    assert d == Decision(False, Rule.LOGIN)

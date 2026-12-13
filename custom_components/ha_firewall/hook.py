@@ -11,6 +11,11 @@ from homeassistant.components.http.const import is_supervisor_unix_socket_reques
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
 
+try:
+    from hass_nabucasa.remote import is_cloud_request as _is_cloud_request
+except ImportError:  # pragma: no cover - hass-nabucasa ships with Home Assistant
+    _is_cloud_request = None
+
 from .blocklog import format_line
 from .const import ALLOW_HEADER, EVENT_BLOCKED, HOOK_INSTALLED_KEY
 from .rules import Rule, decide, parse_ip, resolve_client, sanitize
@@ -18,6 +23,15 @@ from .runtime import active
 from .unlock import UNLOCK_MANAGER_KEY, forwarded_for
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def is_remote_ui_request() -> bool:
+    """True when the current request arrived through Nabu Casa Remote UI.
+
+    Display and logging only: no decision depends on it.
+    """
+    return _is_cloud_request is not None and bool(_is_cloud_request.get())
+
 
 # HA's own middlewares (components/http) the firewall must run inside. The
 # forwarded middleware is always installed; the ban middleware only with
@@ -63,6 +77,17 @@ def _block_response(request: web.Request, rule: Rule) -> web.Response:
     return web.json_response({"message": message}, status=status, headers=headers)
 
 
+def _encoded_separator(request: web.Request) -> bool:
+    """Return True if the raw path holds an encoded slash, backslash or dot.
+
+    aiohttp routes on the still-encoded path while ``request.path`` is
+    decoded, so such a request may reach a different route than the decoded
+    path suggests; it never gets the callback exemption.
+    """
+    raw = request.raw_path.split("?", 1)[0].lower()
+    return "%2f" in raw or "%5c" in raw or "%2e" in raw
+
+
 def _never_unlocked(_ip: object) -> bool:
     return False
 
@@ -90,6 +115,8 @@ def _build_middleware(hass: HomeAssistant) -> Callable[..., Awaitable[web.Stream
             path=request.path,
             method=request.method,
             method_filter=rt.method_filter,
+            callback_exemption=rt.callback_exemption
+            and not _encoded_separator(request),
             trusted=s.trusted,
             is_unlocked=mgr.is_unlocked if mgr is not None else _never_unlocked,
             login_lock=rt.login_lock,
@@ -121,12 +148,13 @@ def _build_middleware(hass: HomeAssistant) -> Callable[..., Awaitable[web.Stream
         path = sanitize(request.path)
         country = sanitize(decision.country, 8)
         now = dt_util.utcnow()
+        via = "remote_ui" if is_remote_ui_request() else "direct"
         stats = rt.stats
         method = sanitize(request.method, 16)
         if rt.log_blocked and (block_log := rt.block_log) is not None:
             # Every block, unthrottled: queued only, a thread does the I/O.
             block_log.write(
-                format_line(now, rule.value, ip_str, country, method, path)
+                format_line(now, rule.value, via, ip_str, country, method, path)
             )
         if stats.record(ip_str, country, rule.value, path or "", now):
             hass.bus.async_fire(
@@ -137,6 +165,7 @@ def _build_middleware(hass: HomeAssistant) -> Callable[..., Awaitable[web.Stream
                     "path": path,
                     "method": method,
                     "rule": rule.value,
+                    "via": via,
                 },
             )
             _LOGGER.warning(

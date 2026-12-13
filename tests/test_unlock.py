@@ -38,6 +38,7 @@ from custom_components.ha_firewall.const import (
 from custom_components.ha_firewall.hook import install_hook
 from custom_components.ha_firewall.runtime import FirewallRuntime, FirewallSettings
 from custom_components.ha_firewall.unlock import (
+    UNLOCK_MAX_BODY_SIZE,
     UNLOCK_MANAGER_KEY,
     UnlockManager,
     UnlockResult,
@@ -917,3 +918,125 @@ async def test_unlock_body_limit_without_ha_view_support(
     assert resp.status == 413
     assert not mgr._ip_failures
     assert _failed(hass) == 0
+
+
+# --- compatibility degradation ------------------------------------------------
+
+ACCOUNTING_WARNING = "ban accounting is not usable"
+
+
+async def test_degraded_failed_attempts_mapping_no_500(
+    hass: HomeAssistant, hass_client_no_auth, caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A plain-dict failed-attempts mapping: normal 403, no ban, one log line."""
+    from custom_components.ha_firewall import unlock
+
+    monkeypatch.setattr(unlock, "_accounting_warned", False)
+    await _setup(hass, threshold=1)
+    app = hass.http.app
+    del app[KEY_FAILED_LOGIN_ATTEMPTS]
+    app[KEY_FAILED_LOGIN_ATTEMPTS] = {}
+    client = await hass_client_no_auth()
+    code = _wrong(_code(SECRET, _now()))
+    for _ in range(2):
+        resp = await client.post(URL, data={"code": code})
+        assert resp.status == 403
+        assert "Invalid code." in await resp.text()
+    assert app[KEY_FAILED_LOGIN_ATTEMPTS] == {}
+    assert not app[KEY_BAN_MANAGER].ip_bans_lookup
+    assert caplog.text.count(ACCOUNTING_WARNING) == 1
+
+
+async def test_disabled_ban_is_silent(
+    hass: HomeAssistant, hass_client_no_auth, caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """IP ban disabled (keys resolved) is not a compatibility problem."""
+    from custom_components.ha_firewall import unlock
+
+    monkeypatch.setattr(unlock, "_accounting_warned", False)
+    await _setup(hass, threshold=None)
+    client = await hass_client_no_auth()
+    resp = await client.post(URL, data={"code": _wrong(_code(SECRET, _now()))})
+    assert resp.status == 403
+    assert ACCOUNTING_WARNING not in caplog.text
+
+
+async def test_degraded_missing_key_no_500(
+    hass: HomeAssistant, hass_client_no_auth, caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A renamed key symbol: normal 403, the success path resets nothing, no crash."""
+    from custom_components.ha_firewall import compat, unlock
+
+    monkeypatch.setattr(unlock, "_accounting_warned", False)
+    await _setup(hass, threshold=1)
+    monkeypatch.setattr(compat, "KEY_LOGIN_THRESHOLD", None)
+    client = await hass_client_no_auth()
+    now = _now()
+    resp = await client.post(URL, data={"code": _wrong(_code(SECRET, now))})
+    assert resp.status == 403
+    assert _failed(hass) == 0
+    assert caplog.text.count(ACCOUNTING_WARNING) == 1
+    resp = await client.post(URL, data={"code": _code(SECRET, now)})
+    assert resp.status == 200
+
+
+async def test_body_limit_fallback(
+    hass: HomeAssistant, hass_client_no_auth, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without a usable _client_max_size only known, small, undecoded bodies pass."""
+    from custom_components.ha_firewall import compat
+
+    rt, mgr = await _setup(hass)
+    monkeypatch.setattr(compat, "body_limit_ok", lambda: False)
+    client = await hass_client_no_auth()
+    code = _wrong(_code(SECRET, _now()))
+
+    async def chunks():
+        yield f"code={code}".encode()
+
+    # Chunked: no Content-Length.
+    resp = await client.post(
+        URL, data=chunks(), headers={"Content-Type": "application/x-www-form-urlencoded"}
+    )
+    assert resp.status == 413
+    assert "Request too large." in await resp.text()
+    # Encoded body with a small Content-Length.
+    resp = await client.post(
+        URL,
+        data=b"x",
+        headers={
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Content-Encoding": "gzip",
+        },
+    )
+    assert resp.status == 413
+    # Declared too large.
+    resp = await client.post(
+        URL,
+        data=b"code=" + b"1" * (UNLOCK_MAX_BODY_SIZE + 1),
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    assert resp.status == 413
+    # None of the rejections counted anything.
+    assert not mgr._ip_failures
+    assert not mgr._global_failures
+    assert _failed(hass) == 0
+    # A plain small POST is handled normally (and a wrong code is counted).
+    resp = await client.post(URL, data={"code": code})
+    assert resp.status == 403
+    assert "Invalid code." in await resp.text()
+    assert _failed(hass) == 1
+    # Identity encoding is accepted too.
+    resp = await client.post(
+        URL,
+        data=b"code=" + code.encode(),
+        headers={
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Content-Encoding": " Identity ",
+        },
+    )
+    assert resp.status == 403
+    assert "Invalid code." in await resp.text()

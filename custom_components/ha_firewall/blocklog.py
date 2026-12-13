@@ -57,6 +57,7 @@ class _PrivateRotatingFileHandler(RotatingFileHandler):
 def format_line(
     now: datetime,
     rule: str,
+    via: str,
     ip: str,
     country: str | None,
     method: str | None,
@@ -64,12 +65,14 @@ def format_line(
 ) -> str:
     """Format one log line; the path comes last because it may contain spaces.
 
+    `via` is `remote_ui` (Nabu Casa Remote UI) or `direct`.
+
     All values must already be sanitized by the caller. Spaces in the fields
     before the path become `_`, so the fields stay in their columns.
     """
     stamp = dt_util.as_local(now).isoformat(timespec="seconds")
     fields = " ".join(
-        (value or "-").replace(" ", "_") for value in (rule, ip, country, method)
+        (value or "-").replace(" ", "_") for value in (rule, via, ip, country, method)
     )
     return f"{stamp} {fields} {path or '-'}"
 

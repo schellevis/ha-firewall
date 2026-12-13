@@ -8,7 +8,6 @@ from pathlib import Path
 import time
 from typing import Any
 
-from homeassistant.components.http.ban import KEY_BAN_MANAGER, KEY_LOGIN_THRESHOLD
 from homeassistant.config_entries import (
     SIGNAL_CONFIG_ENTRY_CHANGED,
     SOURCE_IGNORE,
@@ -24,6 +23,7 @@ from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.event import async_track_time_change, async_track_time_interval
 from homeassistant.util import dt as dt_util
 
+from . import compat
 from .const import (
     BLOCK_LOG_FILE,
     CONF_ALLOWED_ASNS,
@@ -36,6 +36,7 @@ from .const import (
     GEOIP_DIR,
     HOSTING_ASNS,
     ISSUE_ASN,
+    ISSUE_COMPAT,
     ISSUE_GEOIP,
     ISSUE_HOOK,
     ISSUE_HOSTING_ASN,
@@ -76,6 +77,7 @@ __all__ = ["build_safe_settings", "build_settings"]
 _LIFETIME_ISSUES = (
     ISSUE_GEOIP,
     ISSUE_HOOK,
+    ISSUE_COMPAT,
     ISSUE_THRESHOLD,
     ISSUE_ASN,
     ISSUE_HOSTING_ASN,
@@ -130,7 +132,7 @@ def _update_asn_issues(hass: HomeAssistant, rt: FirewallRuntime) -> None:
     _set_issue(
         hass,
         ISSUE_ASN,
-        bool(asns) and not (db is not None and db.loaded),
+        bool(asns) and db is not None and not db.loaded and db.update_attempted,
         ir.IssueSeverity.WARNING,
     )
     hosting = sorted(n for n in asns if n in HOSTING_ASNS)
@@ -341,6 +343,20 @@ async def async_setup_entry(hass: HomeAssistant, entry: FirewallConfigEntry) -> 
         not (rt.hook_installed and hook_order_ok(hass)),
         ir.IssueSeverity.ERROR,
     )
+    missing = compat.missing_surfaces(hass)
+    _set_issue(
+        hass,
+        ISSUE_COMPAT,
+        bool(missing),
+        ir.IssueSeverity.ERROR,
+        {"surfaces": ", ".join(missing)} if missing else None,
+    )
+    if missing:
+        _LOGGER.warning(
+            "HA Firewall: Home Assistant internals changed (%s); "
+            "see the Repairs issue",
+            ", ".join(missing),
+        )
 
     if not rt.geoip.loaded:
         await rt.geoip.async_load()
@@ -367,14 +383,26 @@ async def async_setup_entry(hass: HomeAssistant, entry: FirewallConfigEntry) -> 
         hass.data[VIEW_REGISTERED_KEY] = True
 
     app = hass.http.app
-    threshold_disabled = KEY_BAN_MANAGER not in app or app.get(KEY_LOGIN_THRESHOLD, 0) < 1
+    threshold = app.get(compat.KEY_LOGIN_THRESHOLD)
+    threshold_disabled = (
+        compat.KEY_BAN_MANAGER is None
+        or compat.KEY_LOGIN_THRESHOLD is None
+        or compat.KEY_BAN_MANAGER not in app
+        or type(threshold) is not int
+        or threshold < 1
+    )
     _set_issue(hass, ISSUE_THRESHOLD, threshold_disabled, ir.IssueSeverity.WARNING)
 
     @callback
     def _geoip_changed() -> None:
         if active(hass) is None:
             return
-        _set_issue(hass, ISSUE_GEOIP, not rt.geoip.loaded, ir.IssueSeverity.WARNING)
+        _set_issue(
+            hass,
+            ISSUE_GEOIP,
+            not rt.geoip.loaded and rt.geoip.update_attempted,
+            ir.IssueSeverity.WARNING,
+        )
 
     _geoip_changed()
     entry.async_on_unload(rt.geoip.async_add_listener(_geoip_changed))
