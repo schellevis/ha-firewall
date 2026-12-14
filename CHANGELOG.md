@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.2 — 2026-12-14
 
 - The allowed-countries list may now be empty when at least one AS number is allowed; the country filter then passes only those networks. Previously the form demanded a country even with an AS allowlist. With neither, the form still refuses (message now mentions the AS option).
 

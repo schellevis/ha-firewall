@@ -16,5 +16,5 @@
     "PyQRCode>=1.2.1"
   ],
   "single_config_entry": true,
-  "version": "0.2.1"
+  "version": "0.2.2"
 }
