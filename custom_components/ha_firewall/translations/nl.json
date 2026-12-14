@@ -29,7 +29,7 @@
     "error": {
       "invalid_network": "Een van de vertrouwde netwerken is geen geldig IP-adres of CIDR-netwerk.",
       "invalid_asn": "Een van de AS-nummers is niet geldig. Gebruik een nummer zoals 1136 of AS1136.",
-      "no_countries": "Selecteer minstens één toegestaan land.",
+      "no_countries": "Selecteer minstens één toegestaan land of vul minstens één AS-nummer in.",
       "invalid_code": "Ongeldige code. Probeer het opnieuw."
     },
     "abort": {
@@ -90,7 +90,7 @@
     "error": {
       "invalid_network": "Een van de vertrouwde netwerken is geen geldig IP-adres of CIDR-netwerk.",
       "invalid_asn": "Een van de AS-nummers is niet geldig. Gebruik een nummer zoals 1136 of AS1136.",
-      "no_countries": "Selecteer minstens één toegestaan land.",
+      "no_countries": "Selecteer minstens één toegestaan land of vul minstens één AS-nummer in.",
       "invalid_code": "Ongeldige code. Probeer het opnieuw.",
       "abuseipdb_key_required": "Vul je AbuseIPDB API-sleutel in om de AbuseIPDB-lijst te gebruiken.",
       "invalid_api_key": "AbuseIPDB weigerde deze API-sleutel.",

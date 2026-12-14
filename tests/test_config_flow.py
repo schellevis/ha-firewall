@@ -114,6 +114,24 @@ async def test_no_countries(hass: HomeAssistant) -> None:
     assert result["errors"] == {"base": "no_countries"}
 
 
+async def test_no_countries_with_asns_accepted(hass: HomeAssistant) -> None:
+    """An AS allowlist alone is enough: no countries is accepted then."""
+    first, result = await _to_totp(
+        hass, {**USER_INPUT, CONF_ALLOWED_COUNTRIES: [], CONF_ALLOWED_ASNS: ["AS1136"]}
+    )
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "totp"
+
+
+async def test_no_countries_with_invalid_asn(hass: HomeAssistant) -> None:
+    """With no countries and an unparsable AS, the AS error is shown."""
+    first, result = await _to_totp(
+        hass, {**USER_INPUT, CONF_ALLOWED_COUNTRIES: [], CONF_ALLOWED_ASNS: ["1_136"]}
+    )
+    assert result["step_id"] == "user"
+    assert result["errors"] == {"base": "invalid_asn"}
+
+
 async def test_totp_step_placeholders_and_wrong_code(hass: HomeAssistant) -> None:
     """The totp step shows the secret; a wrong code is rejected."""
     first, result = await _to_totp(hass)
@@ -322,6 +340,36 @@ async def test_settings_saves_allowed_asns(hass: HomeAssistant) -> None:
     assert result["type"] is FlowResultType.CREATE_ENTRY
     reload.assert_not_called()
     assert entry.options[CONF_ALLOWED_ASNS] == [1136, 33915]
+
+
+async def test_settings_saves_asns_without_countries(hass: HomeAssistant) -> None:
+    """Options: an empty country list is saved when AS numbers are given."""
+    entry = await _entry(hass)
+    result = await _open_settings(hass, entry)
+    with patch.object(hass.config_entries, "async_reload", AsyncMock()):
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"],
+            {**USER_INPUT, CONF_ALLOWED_COUNTRIES: [], CONF_ALLOWED_ASNS: ["AS1136"]},
+        )
+        await hass.async_block_till_done()
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert entry.options[CONF_ALLOWED_COUNTRIES] == []
+    assert entry.options[CONF_ALLOWED_ASNS] == [1136]
+    assert hass.data[DOMAIN].settings.allowed_countries == frozenset()
+    assert hass.data[DOMAIN].settings.allowed_asns == frozenset({1136})
+
+
+async def test_settings_no_countries_no_asns_rejected(hass: HomeAssistant) -> None:
+    """Options: no countries and no AS numbers is still rejected."""
+    entry = await _entry(hass)
+    result = await _open_settings(hass, entry)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        {**USER_INPUT, CONF_ALLOWED_COUNTRIES: [], CONF_ALLOWED_ASNS: []},
+    )
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"base": "no_countries"}
+    assert entry.options[CONF_ALLOWED_COUNTRIES] == ["NL"]
 
 
 async def test_settings_drops_former_log_blocked_option(hass: HomeAssistant) -> None:
