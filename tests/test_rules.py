@@ -527,6 +527,16 @@ def test_decide_allowed_country_does_not_look_up() -> None:
     assert calls == []
 
 
+def test_decide_asn_only_allowlist() -> None:
+    """No allowed countries: only the allowlisted AS passes, even from NL."""
+    decision, _ = _asn_decide("203.0.113.5", allowed=frozenset())
+    assert decision == Decision(True, None, "US")
+    decision, _ = _asn_decide(
+        "198.51.100.7", allowed=frozenset(), countries={"198.51.100.7": "NL"}
+    )
+    assert decision == Decision(False, Rule.COUNTRY, "NL")
+
+
 def test_decide_no_country_database_allows() -> None:
     decision, calls = _asn_decide("203.0.113.5", use_country=False)
     assert decision == Decision(True)

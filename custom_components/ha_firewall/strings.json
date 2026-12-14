@@ -29,7 +29,7 @@
     "error": {
       "invalid_network": "One of the trusted networks is not a valid IP address or CIDR network.",
       "invalid_asn": "One of the AS numbers is not valid. Use a number such as 1136 or AS1136.",
-      "no_countries": "Select at least one allowed country.",
+      "no_countries": "Select at least one allowed country or enter at least one AS number.",
       "invalid_code": "Invalid code. Try again."
     },
     "abort": {
@@ -90,7 +90,7 @@
     "error": {
       "invalid_network": "One of the trusted networks is not a valid IP address or CIDR network.",
       "invalid_asn": "One of the AS numbers is not valid. Use a number such as 1136 or AS1136.",
-      "no_countries": "Select at least one allowed country.",
+      "no_countries": "Select at least one allowed country or enter at least one AS number.",
       "invalid_code": "Invalid code. Try again.",
       "abuseipdb_key_required": "Enter your AbuseIPDB API key to use the AbuseIPDB list.",
       "invalid_api_key": "AbuseIPDB refused this API key.",

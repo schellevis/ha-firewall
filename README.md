@@ -83,7 +83,7 @@ At startup HA Firewall also checks the private Home Assistant and aiohttp intern
 
 ## Configuration
 
-- **Allowed countries** — ISO country codes whose IPs may reach Home Assistant (default: `NL`). Unknown/unresolved IPs are treated as not allowed.
+- **Allowed countries** — ISO country codes whose IPs may reach Home Assistant (default: `NL`). Unknown/unresolved IPs are treated as not allowed. May be left empty when at least one AS number is set below: the country filter then lets only those networks through (plus local, trusted and unlocked addresses). While the country database is loaded but the AS database is not (yet), every other address is then blocked by the country filter.
 - **Trusted networks** — additional CIDR/IP ranges that always pass (in addition to all private/loopback/link-local space, see trust boundary).
 - **Allowed networks (AS numbers)** — optional autonomous system (AS) numbers whose addresses bypass the country filter. Enter each as a number such as `1136` or `AS1136`. This affects only the **country filter**; the **login lock** and the unlock flow are unchanged, so an allowlisted AS never makes the login page reachable. **Every customer of an allowlisted network passes the country filter** — a mobile carrier, but equally any hosting provider — so add only networks you trust in full. If an allowlisted number belongs to a recognised cloud or hosting network, a Repairs warning (`hosting_asn_allowed`) lists it; the warning covers well-known providers only and **no warning is not a safety claim** — an unrecognised network can still host third parties.
 - **Jail days** — how long a jailed client stays jailed (default 30, 0 = permanent). Applies to new entries only.

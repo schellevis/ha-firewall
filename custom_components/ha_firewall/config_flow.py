@@ -236,15 +236,20 @@ def _validate_settings(
         str(n).strip() for n in user_input.get(CONF_TRUSTED_NETWORKS, []) if str(n).strip()
     ]
     asns: list[int] = []
-    if not countries:
+    asns_ok = True
+    try:
+        asns = parse_asns(user_input.get(CONF_ALLOWED_ASNS, []))
+    except ValueError:
+        asns_ok = False
+    # An AS allowlist alone is a valid country-filter allowlist: with no
+    # countries only those networks (plus local/trusted/unlocked) pass.
+    if not countries and asns_ok and not asns:
         errors["base"] = "no_countries"
     try:
         parse_networks(networks)
     except ValueError:
         errors["base"] = "invalid_network"
-    try:
-        asns = parse_asns(user_input.get(CONF_ALLOWED_ASNS, []))
-    except ValueError:
+    if not asns_ok:
         errors["base"] = "invalid_asn"
     try:
         # The selector limits the UI; clamp for API writes as well.

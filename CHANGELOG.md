@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.2 — 2026-12-14
+
+- The allowed-countries list may now be empty when at least one AS number is allowed; the country filter then passes only those networks. Previously the form demanded a country even with an AS allowlist. With neither, the form still refuses (message now mentions the AS option).
+
 ## 0.2.1 — 2026-12-13
 
 - The front-door switch is now named "Nabu Casa gatekeeper" (Dutch: "Nabu Casa-poortwachter"). Its entity id stays `switch.ha_firewall_front_door`, also on new installs.
