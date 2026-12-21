@@ -314,7 +314,7 @@ async def test_rejected_download_keeps_previous(lists, aioclient_mock) -> None:
     assert lists.lookup_id(ip_address(LISTED)) == "blocklist_de"
 
 
-async def test_large_change_needs_two_consecutive_identical_downloads(lists, aioclient_mock) -> None:
+async def test_large_change_needs_two_consecutive_large_downloads(lists, aioclient_mock) -> None:
     aioclient_mock.get(BL_URL, text=_body())
     await lists.async_load()
     await _configure(lists, "blocklist_de")
@@ -335,9 +335,32 @@ async def test_large_change_needs_two_consecutive_identical_downloads(lists, aio
     await serve(28, text="<html>x</html>")  # invalid in between: candidate reset
     await serve(35, text=other)
     assert lists.lookup_id(ip_address(LISTED)) == "blocklist_de"
-    await serve(42, text=other)  # second consecutive identical download: accepted
+    await serve(42, text=other)  # second consecutive large change: accepted
     assert lists.lookup_id(ip_address(LISTED)) is None
     assert lists.lookup_id(ip_address("46.0.0.7")) == "blocklist_de"
+
+
+async def test_large_change_confirmed_by_different_next_download(lists, aioclient_mock) -> None:
+    """A volatile list (AbuseIPDB's top 10 000) never repeats itself exactly: the next
+    consecutive download that also differs by more than half confirms the change."""
+    aioclient_mock.get(BL_URL, text=_body())
+    await lists.async_load()
+    await _configure(lists, "blocklist_de")
+    t = dt_util.utcnow()
+    await lists.async_refresh(t)
+
+    async def serve(hours: int, text: str) -> None:
+        aioclient_mock.clear_requests()
+        aioclient_mock.get(BL_URL, text=text)
+        await lists.async_refresh(t + timedelta(hours=hours))
+
+    await serve(7, _body(1500, "46.0.0.0"))  # first large change: held
+    assert lists.lookup_id(ip_address(LISTED)) == "blocklist_de"
+    await serve(14, _body(1500, "47.0.0.0"))  # different, but again a large change: accepted
+    assert lists.lookup_id(ip_address(LISTED)) is None
+    assert lists.lookup_id(ip_address("47.0.0.7")) == "blocklist_de"
+    await serve(21, _body(1500, "48.0.0.0"))  # a new large change starts a new hold
+    assert lists.lookup_id(ip_address("47.0.0.7")) == "blocklist_de"
 
 
 async def test_public_failure_backoff_and_short_retry_after(lists, aioclient_mock) -> None:

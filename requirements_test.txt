@@ -4,3 +4,7 @@ pyotp==2.10.0
 PyQRCode==1.2.1
 mmdb-writer==0.2.7
 netaddr==1.3.0
+# Home Assistant 2026.11.3 pins habluetooth==7.1.2 (package_constraints.txt), but
+# pytest-homeassistant does not; newer releases lack util.recover_adapter, which
+# its fixtures patch, and every test errors at setup.
+habluetooth==7.1.2
