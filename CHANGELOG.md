@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.3 — 2026-12-21
+
+- Fix: a threat list that changed by more than half was only accepted once two consecutive downloads were *identical*. AbuseIPDB's free list never repeats itself between downloads, so it could stay on an old copy indefinitely (log: `list abuseipdb changed by more than half; waiting for confirmation`), and after 3 days the Nabu Casa gatekeeper stopped using it. Now the next consecutive download that again differs by more than half from the accepted copy confirms the change and is stored. An installation that is stuck now recovers on the first download after the update (for AbuseIPDB within 6 hours).
+
 ## 0.2.2 — 2026-12-14
 
 - The allowed-countries list may now be empty when at least one AS number is allowed; the country filter then passes only those networks. Previously the form demanded a country even with an AS allowlist. With neither, the form still refuses (message now mentions the AS option).

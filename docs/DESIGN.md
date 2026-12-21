@@ -242,9 +242,15 @@ order; the middleware only calls `ThreatLists.lookup_id` (pure dict lookups, no 
   previous version kept, when it looks like HTML, more than 1 % of non-comment lines are
   invalid, it has fewer than 1 000 or more than 500 000 distinct valid hosts (IPsum:
   counted over all scores, before the score filter), or the distinct set changes by more
-  than 50 % against the previous accepted version. A large change is accepted only after
-  two **consecutive** downloads with the same digest; a 304, an invalid or a different
-  download in between resets the candidate.
+  than 50 % against the previous accepted version. A large change is held once and
+  accepted on the next **consecutive** download that is again a large change against the
+  accepted version; that download is the one stored and it need not equal the held one
+  (until 0.2.2 it had to have the same digest, which froze AbuseIPDB: its free top-10 000
+  list never repeats itself between 6-hour downloads, so it stayed on a copy from
+  2026-12-14 and fell out of the front door after 3 days). A 304, an invalid download or
+  a small change in between resets the candidate. The persisted key is still
+  `pending_digest`, so a candidate held by 0.2.2 is confirmed by the first download
+  after an update.
 - **Refresh and backoff.** A 30-minute timer asks each selected list whether it is due:
   abuseipdb and blocklist_de 6 h, ipsum 24 h. A public list waits at least 1 h after a
   failure. On 429 the wait is the longer of `Retry-After` (1 h when absent) and 1 h; for

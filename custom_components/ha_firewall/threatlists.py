@@ -700,7 +700,11 @@ class ThreatLists:
             meta.pop("pending_digest", None)
             _LOGGER.warning("HA Firewall: list %s rejected (%s)", list_id, reason)
             return
-        if share > MAX_CHANGE_SHARE and meta.get("pending_digest") != fingerprint:
+        # A large change is held once and accepted when the next consecutive download
+        # is again a large change against the accepted version. It need not be
+        # identical: a volatile list (AbuseIPDB's top 10 000) never repeats itself,
+        # and requiring identity froze it on its old copy indefinitely.
+        if share > MAX_CHANGE_SHARE and "pending_digest" not in meta:
             meta["pending_digest"] = fingerprint
             _LOGGER.warning(
                 "HA Firewall: list %s changed by more than half; waiting for confirmation",
