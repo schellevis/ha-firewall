@@ -479,7 +479,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: FirewallConfigEntry) -> 
     async_reconcile(hass)
 
     if not hass.data.get(VIEW_REGISTERED_KEY):
-        hass.http.register_view(UnlockView)
+        hass.http.register_view(UnlockView(hass))
         hass.data[VIEW_REGISTERED_KEY] = True
 
     app = hass.http.app

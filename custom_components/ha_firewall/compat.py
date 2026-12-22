@@ -1,14 +1,17 @@
 """Runtime compatibility check for the private Home Assistant surfaces we use.
 
-This is the only module that imports the private ``http.ban`` symbols, each
-resolved independently, so a rename in Home Assistant can never stop the
-integration (and its request hook) from loading. Consumers use module-qualified
-access (``compat.KEY_BAN_MANAGER``) so a patched value reaches every use site.
+This is the only module that imports the private ``http.ban`` symbols and
+``is_supervisor_unix_socket_request``, each resolved independently, so a rename
+in Home Assistant can never stop the integration (and its request hook) from
+loading. Consumers use module-qualified access (``compat.KEY_BAN_MANAGER``,
+``compat.is_supervisor_unix_socket_request``) so a patched value reaches every
+use site.
 """
 
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Callable
 import logging
 from typing import Any
 
@@ -20,9 +23,19 @@ try:
 except ImportError:  # pragma: no cover - the http component ships with HA
     _ban = None
 
+try:
+    from homeassistant.components.http import const as _http_const
+except ImportError:  # pragma: no cover - the http component ships with HA
+    _http_const = None
+
 KEY_BAN_MANAGER = getattr(_ban, "KEY_BAN_MANAGER", None)
 KEY_FAILED_LOGIN_ATTEMPTS = getattr(_ban, "KEY_FAILED_LOGIN_ATTEMPTS", None)
 KEY_LOGIN_THRESHOLD = getattr(_ban, "KEY_LOGIN_THRESHOLD", None)
+_SUPERVISOR_CHECK: Callable[[Any], bool] | None = getattr(
+    _http_const, "is_supervisor_unix_socket_request", None
+)
+if not callable(_SUPERVISOR_CHECK):
+    _SUPERVISOR_CHECK = None
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -32,6 +45,21 @@ def body_limit_ok() -> bool:
     try:
         return "_client_max_size" in web.BaseRequest.ATTRS
     except Exception:  # noqa: BLE001 - never raise from a compatibility check
+        return False
+
+
+def is_supervisor_unix_socket_request(request: Any) -> bool:
+    """True for a Supervisor unix-socket request; False if the helper is gone.
+
+    A missing helper fails closed: those requests are then filtered like any
+    other unidentified client, instead of preventing the hook from loading.
+    """
+    check = _SUPERVISOR_CHECK
+    if check is None:
+        return False
+    try:
+        return bool(check(request))
+    except Exception:  # noqa: BLE001 - never raise from the request path
         return False
 
 
@@ -96,6 +124,8 @@ def missing_surfaces(hass: HomeAssistant) -> list[str]:
             missing.append(name)
     if not body_limit_ok():
         missing.append("aiohttp BaseRequest._client_max_size")
+    if _SUPERVISOR_CHECK is None:
+        missing.append("http.const is_supervisor_unix_socket_request")
     try:
         app = hass.http.app
         if _keys_resolved() and KEY_BAN_MANAGER in app:

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.4 — 2026-12-22
+
+- A renamed Home Assistant internal (`KEY_BAN_MANAGER`, `KEY_HASS` or `is_supervisor_unix_socket_request`) no longer prevents HA Firewall from loading. The front door skips only its own IP-ban row when the ban-manager key is missing; a missing Supervisor helper treats those requests as ordinary clients; the unlock view receives Home Assistant at registration. Repairs `compat_changed` names a missing Supervisor helper.
+- Unlock limiter: 10 wrong codes per day per source (IPv4 or IPv6 `/64`); the soft global cap is 10 per hour and the hard cap 20 per hour. After the hard cap a lockout starts at 1 hour and doubles on each repeat (up to 24 hours); 24 hours of rest reset it. A global cap of 40 wrong codes per 24 hours holds a guesser who stays just under the hourly cap. The leak notification appears at 10 wrong codes in an hour or in a day, repeats each time that count doubles, and at least once a day while the guessing continues.
+- Tripwire: a request whose `Referer` or `Origin` names another host is refused but not counted toward the jail, in addition to the existing `Sec-Fetch-Site` check. Mail clients that send none of those headers can still jail an address.
+
 ## 0.2.3 — 2026-12-21
 
 - Fix: a threat list that changed by more than half was only accepted once two consecutive downloads were *identical*. AbuseIPDB's free list never repeats itself between downloads, so it could stay on an old copy indefinitely (log: `list abuseipdb changed by more than half; waiting for confirmation`), and after 3 days the Nabu Casa gatekeeper stopped using it. Now the next consecutive download that again differs by more than half from the accepted copy confirms the change and is stored. An installation that is stuck now recovers on the first download after the update (for AbuseIPDB within 6 hours).

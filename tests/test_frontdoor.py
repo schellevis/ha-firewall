@@ -152,6 +152,18 @@ def test_ha_ban_blocks_both_spellings(
     assert policy.check_policy(GLOBAL) is True
 
 
+def test_missing_ban_manager_key_skips_the_door_ban_row(
+    hass: HomeAssistant, runtime: FirewallRuntime, entry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A renamed ban-manager key skips only the door's ip_ban row."""
+    from custom_components.ha_firewall import compat
+
+    policy = _door(hass, runtime)
+    hass.http = MagicMock(app={KEY_BAN_MANAGER: MagicMock(ip_bans_lookup={GLOBAL: object()})})
+    monkeypatch.setattr(compat, "KEY_BAN_MANAGER", None)
+    assert policy.check_policy(GLOBAL) is True
+
+
 def test_threat_list_denial_follows_the_switch_and_a_missing_manager(
     hass: HomeAssistant, runtime: FirewallRuntime, entry
 ) -> None:

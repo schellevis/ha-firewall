@@ -136,7 +136,7 @@ emergency unlock:
 
 First match wins (`rules.decide`, plus row 1 in the middleware):
 
-1. Supervisor unix socket (HA's `is_supervisor_unix_socket_request`) → allow.
+1. Supervisor unix socket (`compat.is_supervisor_unix_socket_request`, wrapping HA's helper) → allow. If the helper is missing the request is not treated as Supervisor (fail closed) and `compat_changed` names the surface.
 2. Local (HA's `is_local`) or trusted network → allow.
 3. Unlock path `/api/ha_firewall/unlock/…` → allow (handled by the unlock view). This row is before every refusing rule, so the unlock path never appears in block records.
 4. Method filter on and the method is not one of GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS → 405 (`Rule.METHOD`), with `Allow` listing those seven methods in that order. The comparison is case-sensitive. Home Assistant's C parser delivers only llhttp's upper-case methods; the pure-Python parser upper-cases. A lower-case method passed straight to `decide` is refused.
@@ -193,9 +193,15 @@ Gated by the `tripwire` switch (default off) for identified, global clients only
 - **Key**: an IPv4 address, or the IPv6 /64 (`rules.source_key`, built from the
   integer value so a client-chosen scope id never survives).
 - **Corroboration**: a client is jailed on its second tripwire hit within 10 minutes.
-  A hit with `Sec-Fetch-Site` present and not `none`/`same-origin` is answered 403 but
-  not counted, so a lure (`<img src=…/.git/HEAD>` in a page or mail) cannot jail the
-  owner. Local, trusted and unlocked clients and non-global addresses are never jailed.
+  A hit is answered 403 but not counted when `Sec-Fetch-Site` is present and not
+  `none`/`same-origin`, or when `Referer` or `Origin` names a host other than the
+  request's host (or cannot be parsed). A lure (`<img src=…/.git/HEAD>` in a page
+  or mail) is ignored when the client sends one of those signals: modern browsers
+  over HTTPS send `Sec-Fetch-Site`; a page on another host over HTTP often sends
+  `Referer`. Many mail clients send neither, so a lure there can still jail.
+  A scanner can skip the jail by sending `Sec-Fetch-Site: cross-site` or a
+  `Referer`/`Origin` of another host itself (it is still refused).
+  Local, trusted and unlocked clients and non-global addresses are never jailed.
 - **Caps**: 10,000 entries and 10,000 hit counters in `OrderedDict`s; the oldest is
   evicted in O(1). Expired entries are dropped lazily on lookup and by a daily purge.
   `jail_days` 0 = permanent; changing the option affects new entries only.
@@ -477,18 +483,36 @@ or cloud upgrade.
   does a reverse-DNS lookup of the visitor IP. HA 2026.10.4 has no separate
   accounting helper; 2026.12 adds `_async_count_wrong_login`, but it is private
   and `process_wrong_login` still logs the URL, so the adapter stays.
-- **Limiter** (wrong codes on the valid id, window 1 h; review #4):
+- **Limiter** (wrong codes on the valid id; review #4):
   - per *source* (IPv4 address or IPv6 `/64`, so rotating interface ids does not
-    help): 5 → that source is limited;
-  - soft global 20 → only sources without a failure in the window may try (one
-    attempt each); a persistent notification suggests resetting the URL;
-  - hard global 60 → nobody may try (absolute cap on TOTP guesses).
+    help): 5 per hour and 10 per day → that source is limited;
+  - soft global 10 per hour → only sources without a failure in the hour may try
+    (one attempt each);
+  - hard global 20 per hour → nobody may try; a lockout of 1 hour starts, then
+    2, 4, … up to 24 hours if the hard cap is hit again within 24 hours of the
+    previous lockout ending; 24 hours of rest reset the duration to 1 hour;
+  - hard global 40 per day → nobody may try until older failures leave the
+    24-hour window. Without it a guesser staying just under the hourly cap
+    (18 per hour from fresh sources) never started a lockout and kept 432
+    guesses per day;
+  - a persistent notification at 10 wrong codes in an hour or in a day, repeated
+    each time that count doubles and at least once per 24 hours while the daily
+    count stays at 10 or more (the doubling alone goes quiet at a steady rate).
 
-  Trade-off: a pure global lock let four addresses that know the URL lock the
-  owner out for an hour; without any global cap an attacker with many addresses
-  could brute-force the 6-digit code. Now locking everyone out needs ~40 fresh
-  sources per hour, while total guesses stay ≤ 60/hour (≈ 1.8·10⁻⁴ success
-  chance per hour with 3 valid codes in the ±1 window).
+  Per-source counts are taken by time, not by deque length: `_purge` trims only
+  the least recently active sources, so a deque can hold expired stamps. All
+  limiter state is in memory; a restart of Home Assistant clears it.
+
+  Trade-off: a pure global lock let a few addresses that know the URL lock the
+  owner out; without any global cap an attacker with many addresses could
+  brute-force the 6-digit code. Locking everyone out still needs fresh sources
+  (the soft cap), while a sustained guesser is held to at most 40 codes per day
+  by the daily cap, and to about 20 once the lockout has grown (≈ 4 % success
+  chance per year at 40 per day with 3 valid codes in the ±1 window, versus
+  ≈ 79 % at the former 60/hour cap). Under the notification threshold 9 per day
+  remain possible (≈ 3 % per year). The cost is that someone who has the URL
+  can keep the emergency unlock closed for as long as they keep guessing; a
+  leaked URL should be reset anyway, and the notification says so.
 - **Check and accounting are one operation** (reviews #5, #17): the
   authoritative `limited()` check, verification, the failure record and the
   native accounting all run in the manager-owned, shielded task under the lock.
@@ -701,11 +725,16 @@ path.
 ## Version pitfalls (HA 2026.10.4)
 
 **Compatibility check** (`compat.py`): the private `http.ban` symbols
-(`KEY_BAN_MANAGER`, `KEY_FAILED_LOGIN_ATTEMPTS`, `KEY_LOGIN_THRESHOLD`) are imported
-only there, each resolved independently with `getattr` behind an `ImportError`
-fallback, so a rename in Home Assistant can never stop the integration (and its hook)
-from loading. Consumers use module-qualified access (`compat.KEY_...`) so a patched
-value reaches every use site. A `None` key means "renamed or removed" and is distinct
+(`KEY_BAN_MANAGER`, `KEY_FAILED_LOGIN_ATTEMPTS`, `KEY_LOGIN_THRESHOLD`) and
+`is_supervisor_unix_socket_request` are imported only there, each resolved
+independently with `getattr` behind an `ImportError` fallback, so a rename in
+Home Assistant can never stop the integration (and its hook) from loading.
+Consumers use module-qualified access (`compat.KEY_...`,
+`compat.is_supervisor_unix_socket_request`) so a patched value reaches every use
+site. The unlock view receives `hass` at registration and does not import
+`KEY_HASS`. The front door reads `compat.KEY_BAN_MANAGER` and skips only its
+`ip_ban` row when that key is `None`. A missing Supervisor helper returns
+`False`. A `None` key means "renamed or removed" and is distinct
 from "IP ban disabled" (keys resolved, ban manager not in the app). Setup calls
 `missing_surfaces(hass)` before its first `await` and raises the `compat_changed`
 Repairs issue (the names go in the `{surfaces}` placeholder); the check never raises
@@ -830,7 +859,7 @@ unlock after possible exposure. The replay record holds only `sha256(secret)[:16
 
 - **Shared addresses** (CGNAT, NAT64/464XLAT on IPv6-only mobile networks, hotel Wi-Fi)
   are jailed for everyone behind them. Mitigations: two-hit corroboration, the unlock
-  exemption, the `Sec-Fetch-Site` check.
+  exemption, the cross-site check (`Sec-Fetch-Site`, `Referer`, `Origin`).
 - A tripwire hit already inside the middleware chain is evaluated before its jail entry
   exists; the first jailing hit is a 403 anyway (tripwire row), so nothing leaks.
 
@@ -882,8 +911,7 @@ unlock after possible exposure. The replay record holds only `sha256(secret)[:16
   followed by an https final hop is not detected (redirects are still followed).
 - Out of scope, recorded from the 2026-11-30 review (functional changes): redacting
   secret path segments (webhook ids, tokens) from `last_path`/logs/events; a
-  long-term budget for wrong TOTP codes (≈79 %/year at the 60/h hard cap with a
-  leaked URL); rejecting host bits and `/0` in trusted networks; putting the
+  rejecting host bits and `/0` in trusted networks; putting the
   authorization-code exchange on `/auth/token` under the login lock; reporting a
   failed record write in the TOTP reset flow.
 - Test gaps found by mutation testing during the lifecycle refactor (code present
