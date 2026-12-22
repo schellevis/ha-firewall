@@ -17,7 +17,6 @@ from homeassistant.components.http.ban import (
     KEY_BAN_MANAGER,
     KEY_FAILED_LOGIN_ATTEMPTS,
 )
-from homeassistant.components.http.const import KEY_HASS
 from homeassistant.core import CoreState, HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.setup import async_setup_component
@@ -31,9 +30,14 @@ from custom_components.ha_firewall.blocklog import BlockLog
 from custom_components.ha_firewall.const import (
     DOMAIN,
     EVENT_UNLOCKED,
+    LIMIT_ALERT_DAY,
     LIMIT_GLOBAL,
+    LIMIT_GLOBAL_DAY,
     LIMIT_GLOBAL_HARD,
+    LIMIT_LOCKOUT,
+    LIMIT_LOCKOUT_MAX,
     LIMIT_PER_IP,
+    LIMIT_PER_IP_DAY,
 )
 from custom_components.ha_firewall.hook import install_hook
 from custom_components.ha_firewall.runtime import FirewallRuntime, FirewallSettings
@@ -183,24 +187,149 @@ async def test_soft_limit_alerts_once(hass: HomeAssistant) -> None:
     with patch(
         "custom_components.ha_firewall.unlock.persistent_notification.async_create"
     ) as create:
-        for n in range(LIMIT_GLOBAL + 5):
+        for n in range(LIMIT_GLOBAL):
             mgr.record_code_failure(_ip(n))
     create.assert_called_once()
     assert UID not in create.call_args.args[1]
     assert create.call_args.args[3] == "ha_firewall_unlock_attack"
 
 
+async def test_alert_repeats_on_doubling(hass: HomeAssistant) -> None:
+    """The leak notification repeats when the hourly or daily count doubles."""
+    mgr = _manager(hass)
+    with patch(
+        "custom_components.ha_firewall.unlock.persistent_notification.async_create"
+    ) as create:
+        for n in range(LIMIT_GLOBAL_HARD):
+            mgr.record_code_failure(_ip(n))
+    assert create.call_count == 2
+    assert all(UID not in call.args[1] for call in create.call_args_list)
+
+
+async def test_limiter_daily_per_source(hass: HomeAssistant, freezer) -> None:
+    """Ten failures from one source in a day limit that source after the hour."""
+    mgr = _manager(hass)
+    ip = ip_address("198.51.100.1")
+    for _ in range(LIMIT_PER_IP):
+        mgr.record_code_failure(ip)
+    assert mgr.limited(ip)
+    freezer.tick(timedelta(hours=1, seconds=1))
+    assert not mgr.limited(ip)
+    for _ in range(LIMIT_PER_IP_DAY - LIMIT_PER_IP):
+        mgr.record_code_failure(ip)
+        freezer.tick(timedelta(hours=1, seconds=1))
+    assert mgr.limited(ip)
+    assert not mgr.limited(ip_address("198.51.100.2"))
+    freezer.tick(timedelta(hours=24))
+    assert not mgr.limited(ip)
+
+
+async def test_limiter_daily_per_source_ignores_expired(hass: HomeAssistant, freezer) -> None:
+    """Failures older than a day do not count, even if another source is older in the map."""
+    mgr = _manager(hass)
+    owner = ip_address("198.51.100.7")
+    for _ in range(LIMIT_PER_IP):
+        mgr.record_code_failure(owner)
+    freezer.tick(timedelta(hours=23))
+    mgr.record_code_failure(ip_address("203.0.113.9"))  # keeps the purge from reaching owner
+    freezer.tick(timedelta(minutes=30))
+    mgr.record_code_failure(owner)
+    freezer.tick(timedelta(hours=6, minutes=30))  # the first five are over a day old
+    for _ in range(LIMIT_PER_IP_DAY - LIMIT_PER_IP - 1):
+        mgr.record_code_failure(owner)
+        freezer.tick(timedelta(hours=1, seconds=1))
+    assert not mgr.limited(owner)
+
+
+async def test_limiter_global_daily_cap(hass: HomeAssistant, freezer) -> None:
+    """A steady rate under the hourly hard cap is stopped by the daily cap."""
+    mgr = _manager(hass)
+    accepted = 0
+    for n in range(24 * 18 * 3):  # 18 an hour for three days, a fresh source each
+        if not mgr.limited(_ip(n)):
+            mgr.record_code_failure(_ip(n))
+            accepted += 1
+        freezer.tick(timedelta(hours=1) / 18)
+    assert accepted <= LIMIT_GLOBAL_DAY * 3 + LIMIT_GLOBAL_DAY
+
+
+async def test_alert_repeats_daily_under_steady_guessing(hass: HomeAssistant, freezer) -> None:
+    """A steady rate keeps raising the leak notification, at least once a day."""
+    mgr = _manager(hass)
+    days_alerted: set[int] = set()
+    start = dt_util.utcnow()
+    with patch(
+        "custom_components.ha_firewall.unlock.persistent_notification.async_create"
+    ) as create:
+        for n in range(24 * 4):  # one an hour for four days
+            before = create.call_count
+            if not mgr.limited(_ip(n)):
+                mgr.record_code_failure(_ip(n))
+            if create.call_count > before:
+                days_alerted.add((dt_util.utcnow() - start).days)
+            freezer.tick(timedelta(hours=1))
+    assert days_alerted == {0, 1, 2, 3}
+
+
+async def test_daily_alert(hass: HomeAssistant, freezer) -> None:
+    """Ten global failures spread over a day still raise the leak notification."""
+    mgr = _manager(hass)
+    with patch(
+        "custom_components.ha_firewall.unlock.persistent_notification.async_create"
+    ) as create:
+        for n in range(LIMIT_ALERT_DAY):
+            mgr.record_code_failure(_ip(n))
+            freezer.tick(timedelta(hours=2))
+    create.assert_called()
+    assert UID not in create.call_args.args[1]
+
+
+async def test_lockout_escalates_and_resets(hass: HomeAssistant, freezer) -> None:
+    """Hitting the hard cap locks everyone out; repeats double up to 24 h."""
+    mgr = _manager(hass)
+    for n in range(LIMIT_GLOBAL_HARD):
+        mgr.record_code_failure(_ip(n))
+    fresh = ip_address("192.0.2.99")
+    assert mgr.limited(fresh)
+    assert mgr._lockout_span == LIMIT_LOCKOUT
+    freezer.tick(LIMIT_LOCKOUT + timedelta(seconds=1))
+    assert not mgr.limited(fresh)
+    for n in range(LIMIT_GLOBAL_HARD):
+        mgr.record_code_failure(_ip(n + 100))
+    assert mgr._lockout_span == LIMIT_LOCKOUT * 2
+    freezer.tick(LIMIT_LOCKOUT * 2 + timedelta(seconds=1))
+    # The lockout is over, but two hard-cap rounds filled the daily cap.
+    assert not mgr._locked_out(dt_util.utcnow())
+    assert len(mgr._global_day) == LIMIT_GLOBAL_DAY
+    assert mgr.limited(fresh)
+    freezer.tick(timedelta(hours=24))
+    assert not mgr.limited(fresh)
+    for n in range(LIMIT_GLOBAL_HARD):
+        mgr.record_code_failure(_ip(n + 200))
+    assert mgr._lockout_span == LIMIT_LOCKOUT
+    # Cap at 24 hours.
+    mgr._lockout_span = LIMIT_LOCKOUT_MAX
+    mgr._lockout_ended_at = mgr._lockout_until
+    mgr._lockout_until = None
+    mgr._begin_lockout(dt_util.utcnow())
+    assert mgr._lockout_span == LIMIT_LOCKOUT_MAX
+
+
 async def test_limiter_expiry(hass: HomeAssistant, freezer) -> None:
-    """Entries older than one hour expire."""
+    """Hourly entries expire after one hour; daily source failures last a day."""
     mgr = _manager(hass)
     ip = ip_address("198.51.100.1")
     for _ in range(LIMIT_GLOBAL_HARD):
         mgr.record_code_failure(ip)
     assert mgr.limited(ip)
     freezer.tick(timedelta(hours=1, seconds=1))
+    assert mgr.limited(ip)  # daily per-source cap
+    assert mgr._ip_failures
+    assert not mgr._global_failures
+    freezer.tick(timedelta(hours=24))
     assert not mgr.limited(ip)
     assert not mgr._ip_failures
-    assert not mgr._global_failures
+    assert not mgr._global_day
 
 
 async def test_limiter_bounded(hass: HomeAssistant) -> None:
@@ -263,7 +392,7 @@ async def _setup(
     await mgr.async_load()
     hass.data[DOMAIN] = rt
     hass.data[UNLOCK_MANAGER_KEY] = mgr
-    hass.http.register_view(UnlockView)
+    hass.http.register_view(UnlockView(hass))
     return rt, mgr
 
 
@@ -850,9 +979,8 @@ async def test_unidentified_client_404(hass: HomeAssistant) -> None:
     """A request without a usable remote address gets 404 immediately."""
     rt, mgr = await _setup(hass)
     request = MagicMock(remote=None)
-    request.app = {KEY_HASS: hass}
     request.post = AsyncMock()
-    view = UnlockView()
+    view = UnlockView(hass)
     for method in (view.get, view.post):
         resp = await method(request, UID)
         assert resp.status == 404

@@ -279,7 +279,7 @@ async def test_native_ban_wins(env, hass: HomeAssistant) -> None:
 async def test_supervisor_socket_allowed(env) -> None:
     """Supervisor unix socket requests are allowed."""
     with patch(
-        "custom_components.ha_firewall.hook.is_supervisor_unix_socket_request",
+        "custom_components.ha_firewall.compat.is_supervisor_unix_socket_request",
         return_value=True,
     ):
         resp = await env.get("/api/hafw_test", headers=_xff(FOREIGN))
@@ -811,6 +811,26 @@ async def test_cross_site_hits_block_but_never_jail(hass: HomeAssistant, jail_en
     assert rt.jail.contains(ip_address(SCANNER)) is False
     for site in ("none", "same-origin"):
         await client.get("/.env", headers={**_xff(SCANNER), "Sec-Fetch-Site": site})
+    assert rt.jail.contains(ip_address(SCANNER)) is True
+
+
+async def test_foreign_referer_or_origin_never_jails(
+    hass: HomeAssistant, jail_env
+) -> None:
+    """A lure that names another host is refused but not counted."""
+    rt, client = jail_env
+    for headers in (
+        {"Referer": "https://evil.example/lure"},
+        {"Origin": "https://evil.example"},
+        {"Origin": "null"},
+    ):
+        for _ in range(3):
+            resp = await client.get("/.env", headers={**_xff(SCANNER), **headers})
+            assert resp.status == 403
+        assert rt.jail.contains(ip_address(SCANNER)) is False
+    host = client.host
+    await client.get("/.env", headers={**_xff(SCANNER), "Referer": f"http://{host}/"})
+    await client.get("/.env", headers={**_xff(SCANNER), "Origin": f"http://{host}"})
     assert rt.jail.contains(ip_address(SCANNER)) is True
 
 

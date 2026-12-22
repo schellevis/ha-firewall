@@ -63,10 +63,16 @@ BLOCK_LOG_INTERVAL = timedelta(hours=1)
 BLOCK_EMIT_LIMIT = 30
 BLOCK_EMIT_WINDOW = timedelta(minutes=1)
 # Unlock limiter (wrong TOTP codes on the valid unlock id).
-LIMIT_PER_IP = 5  # per source (IPv4 address or IPv6 /64)
-LIMIT_GLOBAL = 20  # soft: afterwards only sources without failures may try
-LIMIT_GLOBAL_HARD = 60  # hard: absolute cap on wrong codes per window
+LIMIT_PER_IP = 5  # per source (IPv4 address or IPv6 /64) per hour
+LIMIT_PER_IP_DAY = 10  # per source per day
+LIMIT_GLOBAL = 10  # soft: afterwards only sources without failures may try
+LIMIT_GLOBAL_HARD = 20  # hard: absolute cap on wrong codes per hour
+LIMIT_GLOBAL_DAY = 40  # hard: absolute cap on wrong codes per day
 LIMIT_WINDOW = timedelta(hours=1)
+LIMIT_DAY = timedelta(hours=24)
+LIMIT_LOCKOUT = timedelta(hours=1)  # first lockout after the hard cap
+LIMIT_LOCKOUT_MAX = timedelta(hours=24)
+LIMIT_ALERT_DAY = 10  # daily global failures that trigger the leak notification
 CONF_ALLOWED_ASNS = "allowed_asns"
 DEFAULT_ALLOWED_ASNS: list[int] = []
 # Former option, now the log_blocked switch; removed from options at setup.

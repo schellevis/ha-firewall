@@ -14,11 +14,11 @@ import time
 from typing import TYPE_CHECKING, Any
 import weakref
 
-from homeassistant.components.http.ban import KEY_BAN_MANAGER
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.util import dt as dt_util
 
+from . import compat
 from .const import DOMAIN, ISSUE_FRONT_DOOR_UNAVAILABLE
 from .hook import record_block
 from .rules import IPAddress, _is_trusted, parse_ip, sanitize
@@ -55,9 +55,10 @@ def _ban_hit(hass: HomeAssistant, ip: IPAddress) -> bool:
     """HA's native ban list, read per call (the manager may be absent)."""
     http = getattr(hass, "http", None)
     app = getattr(http, "app", None)
-    if app is None:
+    key = compat.KEY_BAN_MANAGER
+    if app is None or key is None:
         return False
-    manager = app.get(KEY_BAN_MANAGER)
+    manager = app.get(key)
     lookup = getattr(manager, "ip_bans_lookup", None)
     if not lookup:
         return False

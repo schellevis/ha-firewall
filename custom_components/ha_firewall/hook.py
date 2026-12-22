@@ -6,10 +6,10 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime
 from html import escape
 import logging
+from urllib.parse import urlsplit
 
 from aiohttp import hdrs, web, web_app
 from homeassistant.components import persistent_notification
-from homeassistant.components.http.const import is_supervisor_unix_socket_request
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
 
@@ -18,6 +18,7 @@ try:
 except ImportError:  # pragma: no cover - hass-nabucasa ships with Home Assistant
     _is_cloud_request = None
 
+from . import compat
 from .blocklog import format_line
 from .const import (
     ALLOW_HEADER,
@@ -112,10 +113,45 @@ def _never_unlocked(_ip: object) -> bool:
     return False
 
 
+def _hostname(value: str) -> str | None:
+    """Hostname of a URL or Host header, lower-cased; None if missing."""
+    raw = value.strip()
+    if not raw or raw.lower() == "null":
+        return None
+    if "://" not in raw and not raw.startswith("//"):
+        raw = f"//{raw}"
+    try:
+        host = urlsplit(raw).hostname
+    except ValueError:
+        return None
+    return host.lower() if host else None
+
+
+def _foreign_site(value: str, local_host: str | None) -> bool:
+    """True when a Referer or Origin names another host, or cannot be parsed."""
+    host = _hostname(value)
+    if host is None or local_host is None:
+        return True
+    return host != local_host
+
+
 def _cross_site(request: web.Request) -> bool:
-    """A browser fetch started by another site (a lure in a page or mail)."""
+    """A browser fetch started by another site (a lure in a page or mail).
+
+    ``Sec-Fetch-Site`` is the primary signal (modern browsers, typically HTTPS).
+    A ``Referer`` or ``Origin`` whose host is not this request's host also
+    counts, which covers some HTTP pages and webmail. A missing header is not
+    treated as cross-site: scanners omit them, and so do many mail clients.
+    """
     site = request.headers.get("Sec-Fetch-Site")
-    return site is not None and site not in ("none", "same-origin")
+    if site is not None and site not in ("none", "same-origin"):
+        return True
+    local_host = _hostname(request.host) if request.host else None
+    for header in ("Referer", "Origin"):
+        value = request.headers.get(header)
+        if value and _foreign_site(value, local_host):
+            return True
+    return False
 
 
 def _jail_hit(
@@ -223,7 +259,7 @@ def _build_middleware(hass: HomeAssistant) -> Callable[..., Awaitable[web.Stream
         handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
     ) -> web.StreamResponse:
         found = active(hass)
-        if found is None or is_supervisor_unix_socket_request(request):
+        if found is None or compat.is_supervisor_unix_socket_request(request):
             return await handler(request)
         rt, _entry = found
 

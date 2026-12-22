@@ -21,7 +21,6 @@ from typing import Any, Final
 from aiohttp import hdrs, web
 from homeassistant.components import persistent_notification
 from homeassistant.components.http import HomeAssistantView
-from homeassistant.components.http.const import KEY_HASS
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.hassio import get_supervisor_ip, is_hassio
@@ -33,9 +32,15 @@ import pyotp
 from . import compat
 from .const import (
     EVENT_UNLOCKED,
+    LIMIT_ALERT_DAY,
+    LIMIT_DAY,
     LIMIT_GLOBAL,
+    LIMIT_GLOBAL_DAY,
     LIMIT_GLOBAL_HARD,
+    LIMIT_LOCKOUT,
+    LIMIT_LOCKOUT_MAX,
     LIMIT_PER_IP,
+    LIMIT_PER_IP_DAY,
     LIMIT_WINDOW,
     MIN_UNLOCK_MINUTES,
 )
@@ -222,7 +227,13 @@ class UnlockManager:
         self._deadlines: dict[IPAddress, float] = {}
         self._ip_failures: dict[Source, deque[datetime]] = {}
         self._global_failures: deque[datetime] = deque()
-        self._alerted = False
+        self._global_day: deque[datetime] = deque()
+        self._next_hourly_alert = LIMIT_GLOBAL
+        self._next_daily_alert = LIMIT_ALERT_DAY
+        self._last_alert: datetime | None = None
+        self._lockout_until: datetime | None = None
+        self._lockout_span = LIMIT_LOCKOUT
+        self._lockout_ended_at: datetime | None = None
 
     @property
     def secret_id(self) -> str:
@@ -297,40 +308,70 @@ class UnlockManager:
     # --- limiter ----------------------------------------------------------
 
     def _purge(self, now: datetime) -> None:
-        cutoff = now - LIMIT_WINDOW
-        while self._global_failures and self._global_failures[0] <= cutoff:
+        hour = now - LIMIT_WINDOW
+        day = now - LIMIT_DAY
+        while self._global_failures and self._global_failures[0] <= hour:
             self._global_failures.popleft()
+        while self._global_day and self._global_day[0] <= day:
+            self._global_day.popleft()
+        if len(self._global_failures) < LIMIT_GLOBAL:
+            self._next_hourly_alert = LIMIT_GLOBAL
+        if len(self._global_day) < LIMIT_ALERT_DAY:
+            self._next_daily_alert = LIMIT_ALERT_DAY
+        if self._lockout_until is not None and now >= self._lockout_until:
+            self._lockout_ended_at = self._lockout_until
+            self._lockout_until = None
         # dict order = order of last activity; stop at the first fresh entry
         while self._ip_failures:
             oldest = next(iter(self._ip_failures))
             failures = self._ip_failures[oldest]
-            while failures and failures[0] <= cutoff:
+            while failures and failures[0] <= day:
                 failures.popleft()
             if failures:
                 break
             del self._ip_failures[oldest]
 
+    @staticmethod
+    def _count_since(failures: deque[datetime] | None, cutoff: datetime) -> int:
+        """Failures newer than cutoff.
+
+        Counted by time, not by length: `_purge` only trims the least recently
+        active sources, so a deque may still hold stamps older than a day.
+        """
+        if failures is None:
+            return 0
+        return sum(1 for stamp in failures if stamp > cutoff)
+
+    def _locked_out(self, now: datetime) -> bool:
+        return self._lockout_until is not None and now < self._lockout_until
+
     def limited(self, ip: IPAddress | None) -> bool:
         """Return True if this client may not try a code right now.
 
-        - hard global limit reached: nobody may try (absolute guess cap);
-        - per-source limit reached: that source may not try;
+        - escalating lockout after the hard global cap: nobody may try;
+        - hard global hourly or daily limit reached: nobody may try (absolute
+          guess cap; the daily one also holds a guesser who stays just under
+          the hourly cap and so never starts a lockout);
+        - per-source hourly or daily limit reached: that source may not try;
         - soft global limit reached: only sources without a failure in the
-          window may try (one attempt each), so wrong codes from a few
+          hour may try (one attempt each), so wrong codes from a few
           sources cannot lock a legitimate user out of the emergency unlock.
         """
         now = dt_util.utcnow()
         self._purge(now)
+        if self._locked_out(now):
+            return True
         total = len(self._global_failures)
-        if total >= LIMIT_GLOBAL_HARD:
+        if total >= LIMIT_GLOBAL_HARD or len(self._global_day) >= LIMIT_GLOBAL_DAY:
             return True
         if ip is None:
             return total >= LIMIT_GLOBAL
         failures = self._ip_failures.get(limiter_source(ip))
-        count = len(failures) if failures is not None else 0
-        if count >= LIMIT_PER_IP:
+        hourly = self._count_since(failures, now - LIMIT_WINDOW)
+        daily = self._count_since(failures, now - LIMIT_DAY)
+        if hourly >= LIMIT_PER_IP or daily >= LIMIT_PER_IP_DAY:
             return True
-        return total >= LIMIT_GLOBAL and count > 0
+        return total >= LIMIT_GLOBAL and hourly > 0
 
     def _record_ip(self, ip: IPAddress, now: datetime) -> None:
         source = limiter_source(ip)
@@ -347,10 +388,52 @@ class UnlockManager:
         if ip is not None:
             self._record_ip(ip, now)
         self._global_failures.append(now)
-        if len(self._global_failures) < LIMIT_GLOBAL:
-            self._alerted = False
-        elif not self._alerted:
-            self._alerted = True
+        self._global_day.append(now)
+        if (
+            len(self._global_failures) >= LIMIT_GLOBAL_HARD
+            and not self._locked_out(now)
+        ):
+            self._begin_lockout(now)
+        self._maybe_alert(now)
+
+    def _begin_lockout(self, now: datetime) -> None:
+        """Lock everyone out; double the duration on a repeat within a day."""
+        if (
+            self._lockout_ended_at is not None
+            and now - self._lockout_ended_at >= LIMIT_DAY
+        ):
+            self._lockout_span = LIMIT_LOCKOUT
+        elif self._lockout_ended_at is not None:
+            doubled = self._lockout_span * 2
+            self._lockout_span = (
+                doubled if doubled <= LIMIT_LOCKOUT_MAX else LIMIT_LOCKOUT_MAX
+            )
+        else:
+            self._lockout_span = LIMIT_LOCKOUT
+        self._lockout_until = now + self._lockout_span
+
+    def _maybe_alert(self, now: datetime) -> None:
+        """Alert when a count doubles, and daily while guessing continues.
+
+        The doubling thresholds alone go quiet under a steady rate (the count
+        stops growing), so an ongoing day above the threshold alerts again
+        once 24 hours have passed since the last notification.
+        """
+        hourly = len(self._global_failures)
+        daily = len(self._global_day)
+        alert = daily >= LIMIT_ALERT_DAY and (
+            self._last_alert is None or now - self._last_alert >= LIMIT_DAY
+        )
+        if hourly >= self._next_hourly_alert:
+            alert = True
+            while hourly >= self._next_hourly_alert:
+                self._next_hourly_alert *= 2
+        if daily >= self._next_daily_alert:
+            alert = True
+            while daily >= self._next_daily_alert:
+                self._next_daily_alert *= 2
+        if alert:
+            self._last_alert = now
             self._alert()
 
     def _alert(self) -> None:
@@ -361,9 +444,9 @@ class UnlockManager:
         )
         persistent_notification.async_create(
             self._hass,
-            "Many wrong codes were entered on your emergency unlock URL within an "
-            "hour. If that was not you, the URL may have leaked: use \"Reset "
-            "emergency unlock\" in the HA Firewall options.",
+            "Many wrong codes were entered on your emergency unlock URL. If that "
+            "was not you, the URL may have leaked: use \"Reset emergency unlock\" "
+            "in the HA Firewall options.",
             "HA Firewall: unlock URL under attack?",
             NOTIFICATION_ID_ATTACK,
         )
@@ -609,10 +692,14 @@ class UnlockView(HomeAssistantView):
     requires_auth = False
     max_body_size = UNLOCK_MAX_BODY_SIZE
 
+    def __init__(self, hass: HomeAssistant) -> None:
+        """Bind the view to this Home Assistant instance."""
+        self._hass = hass
+
     async def _resolve(
         self, request: web.Request, unlock_id: str
     ) -> tuple[HomeAssistant, UnlockManager, IPAddress] | web.Response:
-        hass: HomeAssistant = request.app[KEY_HASS]
+        hass = self._hass
         found = active(hass)
         if found is None:
             return _not_found()

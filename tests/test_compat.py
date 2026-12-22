@@ -4,12 +4,16 @@ from __future__ import annotations
 
 from collections import defaultdict
 import importlib
+from pathlib import Path
+import subprocess
+import sys
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from aiohttp import web
 from homeassistant.components.http import HomeAssistantView, ban as ha_ban
+from homeassistant.components.http import const as http_const
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import issue_registry as ir
@@ -245,6 +249,59 @@ def test_import_failure_per_symbol(
         importlib.reload(compat)
     for name in KEY_NAMES:
         assert getattr(compat, name) is not None
+
+
+def test_supervisor_helper_import_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A renamed Supervisor helper resolves to a closed fallback; compat still loads."""
+    try:
+        monkeypatch.delattr(http_const, "is_supervisor_unix_socket_request")
+        importlib.reload(compat)
+        assert compat._SUPERVISOR_CHECK is None
+        assert compat.is_supervisor_unix_socket_request(object()) is False
+    finally:
+        monkeypatch.undo()
+        importlib.reload(compat)
+    assert compat._SUPERVISOR_CHECK is not None
+
+
+async def test_missing_supervisor_helper_is_a_surface(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _http(hass)
+    monkeypatch.setattr(compat, "_SUPERVISOR_CHECK", None)
+    assert compat.missing_surfaces(hass) == [
+        "http.const is_supervisor_unix_socket_request"
+    ]
+    assert compat.is_supervisor_unix_socket_request(object()) is False
+
+
+def test_package_loads_when_private_symbols_are_renamed() -> None:
+    """A rename of the private HA symbols must not stop the package from loading."""
+    script = """
+from homeassistant.components.http import ban, const as http_const
+from homeassistant.helpers import http as helpers_http
+del ban.KEY_BAN_MANAGER
+del http_const.is_supervisor_unix_socket_request
+if hasattr(http_const, "KEY_HASS"):
+    del http_const.KEY_HASS
+if hasattr(helpers_http, "KEY_HASS"):
+    del helpers_http.KEY_HASS
+import custom_components.ha_firewall as pkg
+from custom_components.ha_firewall import compat, frontdoor, hook, unlock
+assert compat.KEY_BAN_MANAGER is None
+assert compat.is_supervisor_unix_socket_request(object()) is False
+assert not hasattr(unlock, "KEY_HASS")
+assert "KEY_BAN_MANAGER" not in frontdoor.__dict__
+assert "is_supervisor_unix_socket_request" not in hook.__dict__
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        check=False,
+        capture_output=True,
+        text=True,
+        cwd=Path(__file__).resolve().parents[1],
+    )
+    assert result.returncode == 0, result.stderr
 
 
 # --- full setup ----------------------------------------------------------------------
